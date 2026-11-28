@@ -54,11 +54,10 @@ private def selects (filter : Option String) (c : Cases.Case) : Bool :=
   | some p => (c.name.splitOn p).length > 1 || (c.input.splitOn p).length > 1
   | none => true
 
-def runCorpus (o : Opts) (selected : Array Cases.Case) : IO UInt32 := do
+def runCorpus (o : Opts) (selected : Array Cases.Case) (baseImports := Builtins.computableImports) :
+    IO UInt32 := do
   let session ← LeanEngine.Session.create
-    { elabNoncomputable := o.elabNoncomputable, pointTimeoutMs := o.timeoutMs
-      baseImports := if o.elabNoncomputable then Builtins.allImports
-                     else Builtins.computableImports }
+    { elabNoncomputable := o.elabNoncomputable, pointTimeoutMs := o.timeoutMs, baseImports }
   IO.println s!"engine: {o.engine.name}"
   let mut results : Array GenExprTests.Result := #[]
   for c in selected do
@@ -72,6 +71,24 @@ def runCorpus (o : Opts) (selected : Array Cases.Case) : IO UInt32 := do
     results := results.push r
   if o.engine.usesLean then IO.println s!"lean: {← session.stats.get}"
   report "corpus" results
+
+/-- A fresh process for each case lets Lean release its analysis imports between cases. -/
+private def runAnalysisCorpus (o : Opts) (selected : Array Cases.Case) : IO UInt32 := do
+  let exe ← IO.appPath
+  let mut failed := 0
+  for c in selected do
+    let result ← IO.Process.output { cmd := exe.toString, args :=
+      #["--analysis-case", c.name, "--engine", o.engine.name, "--timeout", toString o.timeoutMs] }
+    if result.exitCode == 0 then
+      IO.println s!"ok   {c.name}"
+    else
+      failed := failed + 1
+      IO.eprintln s!"FAIL {c.name} (exit {result.exitCode})\n{result.stdout}{result.stderr}"
+  if failed == 0 then
+    IO.println s!"ok  analysis corpus ({selected.size} checks)"
+    return 0
+  IO.eprintln s!"{failed} failure(s) in analysis corpus"
+  return 1
 
 /-- Groups `(imports, label, block)` triples by import set, preserving first-seen order. -/
 private def groupByImports (xs : Array (Array String × String × String)) :
@@ -122,6 +139,10 @@ def checkImports (selected : Array Cases.Case) : IO UInt32 := do
 def main (args : List String) : IO UInt32 := do
   let code ← match args with
     | ["--elab-child", path] => LeanEngine.childMain path
+    | "--analysis-case" :: name :: rest => do
+      match parseArgs rest { elabNoncomputable := true }, Cases.corpus.find? (·.name == name) with
+      | .ok o, some c => runCorpus o #[c] #[]
+      | _, _ => pure 2
     | _ =>
       match parseArgs args {} with
       | .error e =>
@@ -133,6 +154,7 @@ def main (args : List String) : IO UInt32 := do
           for c in selected do IO.println s!"{c.name}  <-  {c.input}"
           pure 0
         else if o.checkImports then checkImports selected
+        else if o.elabNoncomputable && o.engine.usesLean then runAnalysisCorpus o selected
         else runCorpus o selected
   -- A Lean evaluation that timed out was abandoned, not stopped, and its thread would keep the
   -- process alive after `main` returns.

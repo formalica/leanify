@@ -1,8 +1,8 @@
 module
 public import Lean
 public meta import Lean
-public import GenExpr.Verify
-public meta import GenExpr.Verify
+public import GenExpr.Checkers.Verify
+public meta import GenExpr.Checkers.Verify
 public import GenExpr.Render
 public meta import GenExpr.Render
 
@@ -34,8 +34,7 @@ public section
 open Lean
 
 structure Config where
-  /-- Imported once into the shared environment. The default covers every computable reading;
-  use `Builtins.allImports` together with `elabNoncomputable`. -/
+  /-- Base imports for arithmetic. Each candidate can also request the modules it needs. -/
   baseImports : Array String := Builtins.computableImports
   pointTimeoutMs : Nat := 2000
   maxHeartbeats : Nat := 400000
@@ -113,7 +112,8 @@ def Session.envFor (s : Session) (needed : Array String) : IO Environment := do
   let env ← importModules (want.map fun m => { module := m.toName }) {} (trustLevel := 1024)
     (loadExts := true)
   let dt := (← IO.monoMsNow) - t0
-  s.envs.modify (·.push (want, env))
+  let loaded := env.allImportedModuleNames.map Name.toString
+  s.envs.modify (·.push (loaded, env))
   s.stats.modify fun st => { st with imports := st.imports + 1, importMs := st.importMs + dt }
   return env
 

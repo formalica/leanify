@@ -172,13 +172,13 @@ def classifyAst (e : Ast) : Array FragKind :=
 
 /-! ## Definition graph -/
 
-private def mkDefinition (name : String) (params : Array String) (body : Ast) (span : Span)
+def Definition.make (name : String) (params : Array String) (body : Ast) (span : Span)
     (cost : Nat) : Definition :=
   { name, params, body, span, cost, recursive := (referencedNames body).contains name }
 
 /-- Cheapest definition for each referenced name, in dependency order, excluding the goal itself
 (a self-reference is recursion, not a dependency). -/
-private def auxClosure (defs : Array Definition) (main : Definition) :
+def Definition.resolveAux (main : Definition) (defs : Array Definition) :
     Except Reject (Array Definition) := Id.run do
   let pick (n : String) : Option Definition :=
     ((defs.filter fun d => d.name == n).qsort fun a b => a.cost < b.cost)[0]?
@@ -229,7 +229,7 @@ def plan (sc : Scan) (cfg : PlanConfig) : PlanResult := Id.run do
   let mut guards : Array Guard := #[]
   for (span, cost, k) in kinds do
     match k with
-    | .definition name params rhs => defs := defs.push (mkDefinition name params rhs span cost)
+    | .definition name params rhs => defs := defs.push (Definition.make name params rhs span cost)
     | .guard var op bound => guards := guards.push { var, op, bound, span }
     | _ => pure ()
 
@@ -244,7 +244,7 @@ def plan (sc : Scan) (cfg : PlanConfig) : PlanResult := Id.run do
         let free := (nameInfo sc.cls #[] e).unbound
         if free.size == cfg.arity then
           let name := cfg.names[0]?.getD cfg.defaultName
-          anon := anon.push (mkDefinition name free e span (cost + 1))
+          anon := anon.push (Definition.make name free e span (cost + 1))
 
   -- Rank: requested names in order, then any other definition, then anonymous expressions.
   let ranked : Array (Nat × Definition) :=
@@ -263,7 +263,7 @@ def plan (sc : Scan) (cfg : PlanConfig) : PlanResult := Id.run do
     if d.params.size != cfg.arity then
       rejected := rejected.push (d.span, .notDefinitionForm)
       continue
-    match auxClosure defs d with
+    match d.resolveAux defs with
     | .error e => rejected := rejected.push (d.span, e)
     | .ok aux =>
       let gs := guards.filter fun g => d.params.contains g.var

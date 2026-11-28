@@ -79,7 +79,7 @@ typecheck over `ℕ` and still be wrong there. -/
 -- rational base and an integer exponent reproduces 1, 4, 18, 86, …
 #guard lean ["a"] N "a(n) = 2*3^n+(n-2)*2^(2n-1)" == "2 * 3 ^ n + (n - 2) * 2 ^ (2 * n - 1)"
 #guard leanHas 6 ["a"] N "a(n) = 2*3^n+(n-2)*2^(2n-1)"
-  "⌊2 * 3 ^ n + ((n : ℚ) - 2) * 2 ^ (2 * (n : ℤ) - 1)⌋₊"
+  "⌊2 * 3 ^ n + ((n : ℚ) - 2) * (2 : ℚ) ^ (2 * (n : ℤ) - 1)⌋₊"
 
 /-! ### Alternatives of one name, cheapest first -/
 

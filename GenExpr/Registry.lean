@@ -45,6 +45,8 @@ structure Alt where
   argPrec : Array Nat := #[]
   /-- Tie-breaker between alternatives with the same types. -/
   bias : Nat := 0
+  /-- Operation used by the shared arithmetic checker, when it differs from the spelling. -/
+  checkOp : String := ""
 deriving Inhabited, Repr, BEq
 
 namespace Alt
@@ -123,15 +125,15 @@ def arithmetic : Array Alt := Id.run do
   return out
 
 private def fn (key template : String) (params : Array Ty) (result : Ty)
-    (computable := true) (imports : Array String := #[]) (bias := 0) : Alt :=
+    (computable := true) (imports : Array String := #[]) (bias := 0) (checkOp := "") : Alt :=
   -- 1023 rather than 1024: an application used as another application's argument needs
   -- parentheses, so its own precedence must sit just below the argument context.
-  { key, template, params, result, computable, imports, bias, prec := 1023,
+  { key, template, params, result, computable, imports, bias, checkOp, prec := 1023,
     argPrec := Array.replicate params.size 1024 }
 
 private def bracket (key template : String) (params : Array Ty) (result : Ty)
-    (computable := true) (imports : Array String := #[]) (bias := 0) : Alt :=
-  { key, template, params, result, computable, imports, bias, prec := 1024,
+    (computable := true) (imports : Array String := #[]) (bias := 0) (checkOp := "") : Alt :=
+  { key, template, params, result, computable, imports, bias, checkOp, prec := 1024,
     argPrec := Array.replicate params.size 0 }
 
 def functions : Array Alt := #[
@@ -163,6 +165,8 @@ def functions : Array Alt := #[
     (imports := #["Mathlib.Data.Nat.Factorial.DoubleFactorial"]),
 
   fn "binomial" "Nat.choose {0} {1}" #[.nat, .nat] .nat
+    (imports := #["Mathlib.Data.Nat.Choose.Basic"]),
+  fn "C" "Nat.choose {0} {1}" #[.nat, .nat] .nat
     (imports := #["Mathlib.Data.Nat.Choose.Basic"]),
   fn "gcd" "Nat.gcd {0} {1}" #[.nat, .nat] .nat,
   fn "lcm" "Nat.lcm {0} {1}" #[.nat, .nat] .nat,
@@ -215,7 +219,337 @@ def narrowings : Array Alt := #[
     (imports := #["Mathlib.Algebra.Order.Archimedean.Real.Basic"])
 ]
 
-def standard : Registry := { alts := arithmetic ++ functions }
+
+/-- Additional names and input types. The checking operation is independent of the spelling. -/
+def additionalFunctions : Array Alt := #[
+  fn "prime" "GenExpr.Functions.prime {0}" #[.nat] .nat (computable := false)
+    (checkOp := "prime") (imports := #["GenExpr.Functions"]),
+  fn "Prime" "GenExpr.Functions.prime {0}" #[.nat] .nat (computable := false)
+    (checkOp := "prime") (imports := #["GenExpr.Functions"]),
+  fn "nextprime" "GenExpr.Functions.nextprime {0}" #[.nat] .nat (computable := false)
+    (checkOp := "nextprime") (imports := #["GenExpr.Functions"]),
+  fn "nextPrime" "GenExpr.Functions.nextprime {0}" #[.nat] .nat (computable := false)
+    (checkOp := "nextprime") (imports := #["GenExpr.Functions"]),
+  fn "primepi" "Nat.primeCounting {0}" #[.nat] .nat
+    (checkOp := "primeCount") (imports := #["Mathlib.NumberTheory.PrimeCounting"]),
+  fn "PrimePi" "Nat.primeCounting {0}" #[.nat] .nat
+    (checkOp := "primeCount") (imports := #["Mathlib.NumberTheory.PrimeCounting"]),
+  fn "mu" "ArithmeticFunction.moebius {0}" #[.nat] .int
+    (checkOp := "mu") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Moebius"]),
+  fn "moebius" "ArithmeticFunction.moebius {0}" #[.nat] .int
+    (checkOp := "mu") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Moebius"]),
+  fn "mobius" "ArithmeticFunction.moebius {0}" #[.nat] .int
+    (checkOp := "mu") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Moebius"]),
+  fn "MoebiusMu" "ArithmeticFunction.moebius {0}" #[.nat] .int
+    (checkOp := "mu") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Moebius"]),
+  fn "sigma" "ArithmeticFunction.sigma 1 {0}" #[.nat] .nat
+    (checkOp := "sigma1") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "Sigma" "ArithmeticFunction.sigma 1 {0}" #[.nat] .nat
+    (checkOp := "sigma1") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "sigma" "ArithmeticFunction.sigma {0} {1}" #[.nat, .nat] .nat
+    (checkOp := "sigma") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "sigma_k" "ArithmeticFunction.sigma {0} {1}" #[.nat, .nat] .nat
+    (checkOp := "sigma") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "DivisorSigma" "ArithmeticFunction.sigma {0} {1}" #[.nat, .nat] .nat
+    (checkOp := "sigma") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "tau" "ArithmeticFunction.sigma 0 {0}" #[.nat] .nat
+    (checkOp := "tau") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "DivisorCount" "ArithmeticFunction.sigma 0 {0}" #[.nat] .nat
+    (checkOp := "tau") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "omega" "ArithmeticFunction.cardDistinctFactors {0}" #[.nat] .nat
+    (checkOp := "omega") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "PrimeNu" "ArithmeticFunction.cardDistinctFactors {0}" #[.nat] .nat
+    (checkOp := "omega") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "Omega" "ArithmeticFunction.cardFactors {0}" #[.nat] .nat
+    (checkOp := "bigOmega") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "bigomega" "ArithmeticFunction.cardFactors {0}" #[.nat] .nat
+    (checkOp := "bigOmega") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "PrimeOmega" "ArithmeticFunction.cardFactors {0}" #[.nat] .nat
+    (checkOp := "bigOmega") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Misc"]),
+  fn "liouville" "ArithmeticFunction.liouville {0}" #[.nat] .int
+    (checkOp := "liouville") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Liouville"]),
+  fn "carmichael" "ArithmeticFunction.carmichael {0}" #[.nat] .nat (computable := false)
+    (checkOp := "carmichael") (imports := #["Mathlib.NumberTheory.ArithmeticFunction.Carmichael"]),
+  fn "valuation" "Nat.factorization {0} {1}" #[.nat, .nat] .nat
+    (checkOp := "valuation") (imports := #["Mathlib.Data.Nat.Factorization.Defs"]),
+  fn "Jacobi" "jacobiSym {0} {1}" #[.int, .nat] .int
+    (checkOp := "jacobi") (imports := #["Mathlib.NumberTheory.LegendreSymbol.JacobiSymbol"]),
+  fn "jacobiSymbol" "jacobiSym {0} {1}" #[.int, .nat] .int
+    (checkOp := "jacobi") (imports := #["Mathlib.NumberTheory.LegendreSymbol.JacobiSymbol"]),
+  fn "Bell" "Nat.bell {0}" #[.nat] .nat
+    (checkOp := "bell") (imports := #["Mathlib.Combinatorics.Enumerative.Bell"]),
+  fn "bell" "Nat.bell {0}" #[.nat] .nat
+    (checkOp := "bell") (imports := #["Mathlib.Combinatorics.Enumerative.Bell"]),
+  fn "Stirling1" "GenExpr.Functions.Stirling1 {0} {1}" #[.nat, .nat] .int (computable := false)
+    (checkOp := "stirlingSigned") (imports := #["GenExpr.Functions"]),
+  fn "StirlingS1" "GenExpr.Functions.Stirling1 {0} {1}" #[.nat, .nat] .int (computable := false)
+    (checkOp := "stirlingSigned") (imports := #["GenExpr.Functions"]),
+  fn "UnsignedStirling1" "Nat.stirlingFirst {0} {1}" #[.nat, .nat] .nat
+    (checkOp := "stirlingFirst") (imports := #["Mathlib.Combinatorics.Enumerative.Stirling"]),
+  fn "Stirling2" "Nat.stirlingSecond {0} {1}" #[.nat, .nat] .nat
+    (checkOp := "stirlingSecond") (imports := #["Mathlib.Combinatorics.Enumerative.Stirling"]),
+  fn "StirlingS2" "Nat.stirlingSecond {0} {1}" #[.nat, .nat] .nat
+    (checkOp := "stirlingSecond") (imports := #["Mathlib.Combinatorics.Enumerative.Stirling"]),
+  fn "Catalan" "catalan {0}" #[.nat] .nat
+    (checkOp := "catalan") (imports := #["Mathlib.Combinatorics.Enumerative.Catalan.Basic"]),
+  fn "catalan" "catalan {0}" #[.nat] .nat
+    (checkOp := "catalan") (imports := #["Mathlib.Combinatorics.Enumerative.Catalan.Basic"]),
+  fn "CatalanNumber" "catalan {0}" #[.nat] .nat
+    (checkOp := "catalan") (imports := #["Mathlib.Combinatorics.Enumerative.Catalan.Basic"]),
+  fn "Fibonacci" "Nat.fib {0}" #[.nat] .nat
+    (checkOp := "fib") (imports := #["Mathlib.Data.Nat.Fib.Basic"]),
+  fn "fib" "Nat.fib {0}" #[.nat] .nat
+    (checkOp := "fib") (imports := #["Mathlib.Data.Nat.Fib.Basic"]),
+  fn "Bernoulli" "bernoulli {0}" #[.nat] .rat (computable := false)
+    (checkOp := "bernoulli") (imports := #["Mathlib.NumberTheory.Bernoulli"]),
+  fn "BernoulliB" "bernoulli {0}" #[.nat] .rat (computable := false)
+    (checkOp := "bernoulli") (imports := #["Mathlib.NumberTheory.Bernoulli"]),
+  fn "bernoulli" "bernoulli {0}" #[.nat] .rat (computable := false)
+    (checkOp := "bernoulli") (imports := #["Mathlib.NumberTheory.Bernoulli"]),
+  fn "Bernoulli" "GenExpr.Functions.Polynomials.Bernoulli {0} {1}" #[.nat, .rat] .rat (computable := false)
+    (checkOp := "bernoulliPoly") (imports := #["GenExpr.Functions"]),
+  fn "BernoulliB" "GenExpr.Functions.Polynomials.Bernoulli {0} {1}" #[.nat, .rat] .rat (computable := false)
+    (checkOp := "bernoulliPoly") (imports := #["GenExpr.Functions"]),
+  fn "bernoulli" "GenExpr.Functions.Polynomials.Bernoulli {0} {1}" #[.nat, .rat] .rat (computable := false)
+    (checkOp := "bernoulliPoly") (imports := #["GenExpr.Functions"]),
+  fn "HarmonicNumber" "harmonic {0}" #[.nat] .rat
+    (checkOp := "harmonic") (imports := #["Mathlib.NumberTheory.Harmonic.Defs"]),
+  fn "harmonic" "harmonic {0}" #[.nat] .rat
+    (checkOp := "harmonic") (imports := #["Mathlib.NumberTheory.Harmonic.Defs"]),
+  bracket "numerator" "({0}).num" #[.rat] .int
+    (checkOp := "num"),
+  bracket "numer" "({0}).num" #[.rat] .int
+    (checkOp := "num"),
+  bracket "denominator" "({0}).den" #[.rat] .nat
+    (checkOp := "den"),
+  bracket "denom" "({0}).den" #[.rat] .nat
+    (checkOp := "den"),
+  fn "RisingFactorial" "Nat.ascFactorial {0} {1}" #[.nat, .nat] .nat
+    (checkOp := "rising") (imports := #["Mathlib.Data.Nat.Factorial.Basic"]),
+  fn "FallingFactorial" "Nat.descFactorial {0} {1}" #[.nat, .nat] .nat
+    (checkOp := "falling") (imports := #["Mathlib.Data.Nat.Factorial.Basic"]),
+  fn "binomial" "Ring.choose {0} {1}" #[.int, .nat] .int
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial"]),
+  fn "binom" "Ring.choose {0} {1}" #[.int, .nat] .int
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial"]),
+  fn "Binomial" "Ring.choose {0} {1}" #[.int, .nat] .int
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial"]),
+  fn "C" "Ring.choose {0} {1}" #[.int, .nat] .int
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial"]),
+  fn "binomial" "Ring.choose {0} {1}" #[.rat, .nat] .rat (computable := false)
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial", "Mathlib.Algebra.Field.Rat"]),
+  fn "binom" "Ring.choose {0} {1}" #[.rat, .nat] .rat (computable := false)
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial", "Mathlib.Algebra.Field.Rat"]),
+  fn "Binomial" "Ring.choose {0} {1}" #[.rat, .nat] .rat (computable := false)
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial", "Mathlib.Algebra.Field.Rat"]),
+  fn "C" "Ring.choose {0} {1}" #[.rat, .nat] .rat (computable := false)
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial", "Mathlib.Algebra.Field.Rat"]),
+  fn "binomial" "Ring.choose {0} {1}" #[.real, .nat] .real (computable := false)
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial"]),
+  fn "binom" "Ring.choose {0} {1}" #[.real, .nat] .real (computable := false)
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial"]),
+  fn "Binomial" "Ring.choose {0} {1}" #[.real, .nat] .real (computable := false)
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial"]),
+  fn "C" "Ring.choose {0} {1}" #[.real, .nat] .real (computable := false)
+    (checkOp := "ringChoose") (imports := #["Mathlib.RingTheory.Binomial"]),
+  fn "round" "round {0}" #[.rat] .int
+    (checkOp := "round") (imports := #["Mathlib.Algebra.Order.Round", "Mathlib.Data.Rat.Floor"]),
+  fn "fract" "Int.fract {0}" #[.rat] .rat
+    (checkOp := "fract") (imports := #["Mathlib.Data.Rat.Floor"]),
+  fn "frac" "Int.fract {0}" #[.rat] .rat
+    (checkOp := "fract") (imports := #["Mathlib.Data.Rat.Floor"]),
+  fn "round" "round {0}" #[.real] .int (computable := false)
+    (checkOp := "round")
+    (imports := #["Mathlib.Algebra.Order.Round", "Mathlib.Algebra.Order.Archimedean.Real.Basic"]),
+  fn "fract" "Int.fract {0}" #[.real] .real (computable := false)
+    (checkOp := "fract") (imports := #["Mathlib.Algebra.Order.Archimedean.Real.Basic"]),
+  fn "frac" "Int.fract {0}" #[.real] .real (computable := false)
+    (checkOp := "fract") (imports := #["Mathlib.Algebra.Order.Archimedean.Real.Basic"]),
+  fn "sign" "Int.sign {0}" #[.int] .int
+    (checkOp := "sign"),
+  fn "sgn" "Int.sign {0}" #[.int] .int
+    (checkOp := "sign"),
+  fn "sign" "Real.sign {0}" #[.real] .real (computable := false)
+    (checkOp := "sign") (imports := #["Mathlib.Basic.Real.Sign"]),
+  fn "sgn" "Real.sign {0}" #[.real] .real (computable := false)
+    (checkOp := "sign") (imports := #["Mathlib.Basic.Real.Sign"]),
+  bracket "abs" "|{0}|" #[.rat] .rat
+    (checkOp := "abs")
+    (imports := #["Mathlib.Data.Rat.Floor", "Mathlib.Algebra.Order.Group.Unbundled.Abs"]),
+  bracket "floor" "⌊{0}⌋" #[.real] .int (computable := false)
+    (checkOp := "floor") (imports := #["Mathlib.Algebra.Order.Archimedean.Real.Basic"]),
+  bracket "ceiling" "⌈{0}⌉" #[.real] .int (computable := false)
+    (checkOp := "ceil") (imports := #["Mathlib.Algebra.Order.Archimedean.Real.Basic"]),
+  bracket "ceil" "⌈{0}⌉" #[.real] .int (computable := false)
+    (checkOp := "ceil") (imports := #["Mathlib.Algebra.Order.Archimedean.Real.Basic"]),
+  bracket "ceiling" "⌈{0}⌉₊" #[.real] .nat (computable := false)
+    (checkOp := "natCeil") (imports := #["Mathlib.Algebra.Order.Archimedean.Real.Basic"]),
+  bracket "ceil" "⌈{0}⌉₊" #[.real] .nat (computable := false)
+    (checkOp := "natCeil") (imports := #["Mathlib.Algebra.Order.Archimedean.Real.Basic"]),
+  fn "arcsin" "Real.arcsin {0}" #[.real] .real (computable := false)
+    (checkOp := "asin") (imports := #["Mathlib.Analysis.SpecialFunctions.Trigonometric.Inverse"]),
+  fn "asin" "Real.arcsin {0}" #[.real] .real (computable := false)
+    (checkOp := "asin") (imports := #["Mathlib.Analysis.SpecialFunctions.Trigonometric.Inverse"]),
+  fn "arccos" "Real.arccos {0}" #[.real] .real (computable := false)
+    (checkOp := "acos") (imports := #["Mathlib.Analysis.SpecialFunctions.Trigonometric.Inverse"]),
+  fn "acos" "Real.arccos {0}" #[.real] .real (computable := false)
+    (checkOp := "acos") (imports := #["Mathlib.Analysis.SpecialFunctions.Trigonometric.Inverse"]),
+  fn "arctan" "Real.arctan {0}" #[.real] .real (computable := false)
+    (checkOp := "atan") (imports := #["Mathlib.Analysis.SpecialFunctions.Trigonometric.Arctan"]),
+  fn "atan" "Real.arctan {0}" #[.real] .real (computable := false)
+    (checkOp := "atan") (imports := #["Mathlib.Analysis.SpecialFunctions.Trigonometric.Arctan"]),
+  fn "arsinh" "Real.arsinh {0}" #[.real] .real (computable := false)
+    (checkOp := "asinh") (imports := #["Mathlib.Analysis.SpecialFunctions.Arsinh"]),
+  fn "asinh" "Real.arsinh {0}" #[.real] .real (computable := false)
+    (checkOp := "asinh") (imports := #["Mathlib.Analysis.SpecialFunctions.Arsinh"]),
+  fn "arcosh" "Real.arcosh {0}" #[.real] .real (computable := false)
+    (checkOp := "acosh") (imports := #["Mathlib.Analysis.SpecialFunctions.Arcosh"]),
+  fn "acosh" "Real.arcosh {0}" #[.real] .real (computable := false)
+    (checkOp := "acosh") (imports := #["Mathlib.Analysis.SpecialFunctions.Arcosh"]),
+  fn "arccosh" "Real.arcosh {0}" #[.real] .real (computable := false)
+    (checkOp := "acosh") (imports := #["Mathlib.Analysis.SpecialFunctions.Arcosh"]),
+  fn "artanh" "Real.artanh {0}" #[.real] .real (computable := false)
+    (checkOp := "atanh") (imports := #["Mathlib.Analysis.SpecialFunctions.Artanh"]),
+  fn "atanh" "Real.artanh {0}" #[.real] .real (computable := false)
+    (checkOp := "atanh") (imports := #["Mathlib.Analysis.SpecialFunctions.Artanh"]),
+  fn "arctanh" "Real.artanh {0}" #[.real] .real (computable := false)
+    (checkOp := "atanh") (imports := #["Mathlib.Analysis.SpecialFunctions.Artanh"]),
+  fn "sinh" "Real.sinh {0}" #[.real] .real (computable := false)
+    (checkOp := "sinh") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  fn "cosh" "Real.cosh {0}" #[.real] .real (computable := false)
+    (checkOp := "cosh") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  fn "tanh" "Real.tanh {0}" #[.real] .real (computable := false)
+    (checkOp := "tanh") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  bracket "sec" "(Real.cos {0})⁻¹" #[.real] .real (computable := false)
+    (checkOp := "sec") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  bracket "csc" "(Real.sin {0})⁻¹" #[.real] .real (computable := false)
+    (checkOp := "csc") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  bracket "cot" "(Real.tan {0})⁻¹" #[.real] .real (computable := false)
+    (checkOp := "cot") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  bracket "sech" "(Real.cosh {0})⁻¹" #[.real] .real (computable := false)
+    (checkOp := "sech") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  bracket "csch" "(Real.sinh {0})⁻¹" #[.real] .real (computable := false)
+    (checkOp := "csch") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  bracket "coth" "(Real.tanh {0})⁻¹" #[.real] .real (computable := false)
+    (checkOp := "coth") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  fn "Gamma" "Real.Gamma {0}" #[.real] .real (computable := false)
+    (checkOp := "realGamma") (imports := #["Mathlib.Analysis.SpecialFunctions.Gamma.Basic"]),
+  fn "gamma" "Real.Gamma {0}" #[.real] .real (computable := false)
+    (checkOp := "realGamma") (imports := #["Mathlib.Analysis.SpecialFunctions.Gamma.Basic"]),
+  fn "Gamma" "Complex.Gamma {0}" #[.complex] .complex (computable := false)
+    (checkOp := "gamma") (imports := #["Mathlib.Analysis.SpecialFunctions.Gamma.Basic"]),
+  fn "gamma" "Complex.Gamma {0}" #[.complex] .complex (computable := false)
+    (checkOp := "gamma") (imports := #["Mathlib.Analysis.SpecialFunctions.Gamma.Basic"]),
+  bracket "EulerGamma" "Real.eulerMascheroniConstant" #[] .real (computable := false)
+    (checkOp := "EulerGamma") (imports := #["Mathlib.NumberTheory.Harmonic.EulerMascheroni"]),
+  bracket "Pi" "Real.pi" #[] .real (computable := false)
+    (checkOp := "pi") (imports := #["Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic"]),
+  bracket "I" "Complex.I" #[] .complex (computable := false)
+    (checkOp := "i") (imports := #["Mathlib.Data.Complex.Basic"]),
+  fn "exp" "Complex.exp {0}" #[.complex] .complex (computable := false)
+    (checkOp := "exp") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  fn "log" "Complex.log {0}" #[.complex] .complex (computable := false)
+    (checkOp := "log") (imports := #["Mathlib.Analysis.SpecialFunctions.Complex.Log"]),
+  fn "sin" "Complex.sin {0}" #[.complex] .complex (computable := false)
+    (checkOp := "sin") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  fn "cos" "Complex.cos {0}" #[.complex] .complex (computable := false)
+    (checkOp := "cos") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  fn "tan" "Complex.tan {0}" #[.complex] .complex (computable := false)
+    (checkOp := "tan") (imports := #["Mathlib.Analysis.Complex.Trigonometric"]),
+  fn "Re" "Complex.re {0}" #[.complex] .real (computable := false)
+    (checkOp := "re") (imports := #["Mathlib.Data.Complex.Basic"]),
+  fn "re" "Complex.re {0}" #[.complex] .real (computable := false)
+    (checkOp := "re") (imports := #["Mathlib.Data.Complex.Basic"]),
+  fn "Im" "Complex.im {0}" #[.complex] .real (computable := false)
+    (checkOp := "im") (imports := #["Mathlib.Data.Complex.Basic"]),
+  fn "im" "Complex.im {0}" #[.complex] .real (computable := false)
+    (checkOp := "im") (imports := #["Mathlib.Data.Complex.Basic"]),
+  fn "conj" "star {0}" #[.complex] .complex (computable := false)
+    (checkOp := "conj") (imports := #["Mathlib.Data.Complex.Basic"]),
+  fn "arg" "Complex.arg {0}" #[.complex] .real (computable := false)
+    (checkOp := "arg") (imports := #["Mathlib.Analysis.SpecialFunctions.Complex.Arg"]),
+  bracket "abs" "‖{0}‖" #[.complex] .real (computable := false)
+    (checkOp := "abs") (imports := #["Mathlib.Analysis.Complex.Basic"]),
+  fn "sqrt" "GenExpr.Functions.ForComplex.sqrt {0}" #[.complex] .complex (computable := false)
+    (checkOp := "sqrt") (imports := #["GenExpr.Functions"]),
+  fn "digamma" "Complex.digamma {0}" #[.complex] .complex (computable := false)
+    (checkOp := "digamma") (imports := #["Mathlib.Analysis.SpecialFunctions.Gamma.Digamma"]),
+  fn "Psi" "Complex.digamma {0}" #[.complex] .complex (computable := false)
+    (checkOp := "digamma") (imports := #["Mathlib.Analysis.SpecialFunctions.Gamma.Digamma"]),
+  fn "zeta" "riemannZeta {0}" #[.complex] .complex (computable := false)
+    (checkOp := "zeta") (imports := #["Mathlib.NumberTheory.LSeries.RiemannZeta"]),
+  fn "Zeta" "riemannZeta {0}" #[.complex] .complex (computable := false)
+    (checkOp := "zeta") (imports := #["Mathlib.NumberTheory.LSeries.RiemannZeta"]),
+  fn "zeta" "GenExpr.Functions.ForReal.zeta {0}" #[.real] .real (computable := false)
+    (checkOp := "realZeta") (imports := #["GenExpr.Functions"]),
+  fn "Zeta" "GenExpr.Functions.ForReal.zeta {0}" #[.real] .real (computable := false)
+    (checkOp := "realZeta") (imports := #["GenExpr.Functions"]),
+  fn "2F1" "ordinaryHypergeometric {0} {1} {2} {3}" #[.complex, .complex, .complex, .complex] .complex (computable := false)
+    (checkOp := "2F1")
+    (imports := #["Mathlib.Analysis.SpecialFunctions.OrdinaryHypergeometric", "Mathlib.Analysis.Complex.Basic"]),
+  fn "BesselJ" "Complex.besselJ {0} {1}" #[.complex, .complex] .complex (computable := false)
+    (checkOp := "besselJ") (imports := #["Mathlib.Analysis.SpecialFunctions.Bessel"]),
+  fn "partition" "GenExpr.Functions.partition {0}" #[.nat] .nat (computable := false)
+    (checkOp := "partition") (imports := #["GenExpr.Functions"]),
+  fn "partitions" "GenExpr.Functions.partition {0}" #[.nat] .nat (computable := false)
+    (checkOp := "partition") (imports := #["GenExpr.Functions"]),
+  fn "Pell" "GenExpr.Functions.Pell {0}" #[.nat] .nat
+    (checkOp := "pell") (imports := #["GenExpr.Functions.Discrete"]),
+  fn "Lucas" "GenExpr.Functions.Lucas {0}" #[.nat] .nat
+    (checkOp := "lucas") (imports := #["GenExpr.Functions.Discrete"]),
+  fn "digitSum" "GenExpr.Functions.digitSum {0} {1}" #[.nat, .nat] .nat
+    (checkOp := "digitSum") (imports := #["GenExpr.Functions.Discrete"]),
+  fn "popcount" "GenExpr.Functions.popcount {0}" #[.nat] .nat
+    (checkOp := "popcount") (imports := #["GenExpr.Functions.Discrete"]),
+  fn "Pochhammer" "GenExpr.Functions.ForRat.Pochhammer {0} {1}" #[.rat, .nat] .rat (computable := false)
+    (checkOp := "pochhammer") (imports := #["GenExpr.Functions"]),
+  fn "Pochhammer" "GenExpr.Functions.ForComplex.Pochhammer {0} {1}" #[.complex, .nat] .complex (computable := false)
+    (checkOp := "pochhammer") (imports := #["GenExpr.Functions"]),
+  fn "FallingFactorial" "GenExpr.Functions.ForRat.FallingFactorial {0} {1}" #[.rat, .nat] .rat (computable := false)
+    (checkOp := "descPochhammer") (imports := #["GenExpr.Functions"]),
+  fn "ChebyshevT" "GenExpr.Functions.ChebyshevT {0} {1}" #[.int, .real] .real (computable := false)
+    (checkOp := "chebyshevT") (imports := #["GenExpr.Functions"]),
+  fn "ChebyshevU" "GenExpr.Functions.ChebyshevU {0} {1}" #[.int, .real] .real (computable := false)
+    (checkOp := "chebyshevU") (imports := #["GenExpr.Functions"])
+]
+
+def hypergeomAlt (upper lower : Nat) : Alt :=
+  let args (start count : Nat) :=
+    ", ".intercalate ((List.range count).map fun i => "{" ++ toString (start + i) ++ "}")
+  let template := "GenExpr.Funcs.hypergeom [" ++ args 0 upper ++ "] [" ++ args upper lower ++
+    "] {" ++ toString (upper + lower) ++ "}"
+  fn "hypergeom" template (Array.replicate (upper + lower + 1) .rat) .rat
+    (computable := false) (checkOp := s!"hypergeom/{upper}/{lower}") (imports := #["GenExpr.Funcs"])
+
+private def oeisFunctions : Array Alt := #[
+  fn "LucasL" "GenExpr.Funcs.LucasL {0}" #[.int] .int
+    (checkOp := "lucasSigned") (imports := #["GenExpr.Funcs"]),
+  fn "DedekindPsi" "GenExpr.Funcs.DedekindPsi {0}" #[.nat] .nat
+    (checkOp := "dedekindPsi") (imports := #["GenExpr.Funcs"]),
+  fn "subfactorial" "GenExpr.Funcs.subfactorial {0}" #[.nat] .nat
+    (checkOp := "subfactorial") (imports := #["GenExpr.Funcs"]),
+  fn "primorial" "GenExpr.Funcs.primorial {0}" #[.nat] .nat
+    (checkOp := "primorial") (imports := #["GenExpr.Funcs"])]
+
+private def conditionAlts : Array Alt :=
+  #[
+    { key := "and", template := "{0} ∧ {1}", params := #[.prop, .prop], result := .prop,
+      prec := 35, argPrec := #[36, 35] },
+    { key := "or", template := "{0} ∨ {1}", params := #[.prop, .prop], result := .prop,
+      prec := 30, argPrec := #[31, 30] },
+    { key := "iff", template := "{0} ↔ {1}", params := #[.prop, .prop], result := .prop,
+      prec := 25, argPrec := #[26, 26] },
+    { key := "implies", template := "{0} → {1}", params := #[.prop, .prop], result := .prop,
+      prec := 25, argPrec := #[26, 25] },
+    { key := "not", template := "¬ {0}", params := #[.prop], result := .prop,
+      prec := 40, argPrec := #[40] },
+    fn "isprime" "Nat.Prime {0}" #[.nat] .prop (imports := #["Mathlib.Data.Nat.Prime.Defs"])
+  ] ++ (tower.map (fun t =>
+    { key := "ite", template := "if {0} then {1} else {2}", params := #[.prop, t, t], result := t,
+      transparent := true, computable := t.isComputable, prec := 1, argPrec := #[0, 0, 0] })).toArray
+
+def standard : Registry :=
+  { alts := arithmetic ++ functions ++ additionalFunctions ++ oeisFunctions ++ conditionAlts }
 
 /-! ## Propositions
 
@@ -274,10 +608,10 @@ def aggImports (kind : AggKind) (bounded divisors : Bool) : Array String :=
       #["Mathlib.Algebra.BigOperators.Group.Finset.Defs", "Mathlib.Order.Interval.Finset.Nat"]
     else #["Mathlib.Topology.Algebra.InfiniteSum.Defs", "Mathlib.Topology.Instances.Real.Lemmas"]
 
-/-- Every import a computable reading of the standard catalogue can need. Importing these once
-lets a single environment serve every candidate that can be evaluated. -/
+/-- Imports shared by the core arithmetic catalogue. Special functions bring their own
+imports when a candidate uses them. -/
 def computableImports : Array String :=
-  let alts := (standard.alts ++ narrowings).filter (·.computable)
+  let alts := (arithmetic ++ functions ++ narrowings).filter (·.computable)
   let all := (alts.map (·.imports)).flatten ++ typeImports .nat ++ typeImports .int ++
     typeImports .rat ++ aggImports .sum true false ++ aggImports .sum true true
   (all.foldl (fun acc s => if acc.contains s then acc else acc.push s) #[]).qsort (· < ·)

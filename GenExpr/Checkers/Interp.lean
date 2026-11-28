@@ -90,10 +90,13 @@ def doubleFactorial : Nat → Nat
   | 1 => 1
   | n + 2 => (n + 2) * doubleFactorial n
 
-def choose : Nat → Nat → Nat
-  | _, 0 => 1
-  | 0, _ + 1 => 0
-  | n + 1, k + 1 => choose n k + choose n (k + 1)
+def choose (n k : Nat) : Nat := Id.run do
+  if k > n then return 0
+  let k := min k (n - k)
+  let mut c := 1
+  for i in [0:k] do
+    c := c * (n - i) / (i + 1)
+  return c
 
 /-- Largest `k` with `b ^ k ≤ n`, matching `Nat.log`. -/
 def natLog (b n : Nat) : Nat := Id.run do
@@ -131,9 +134,7 @@ def divisors (n : Nat) : Array Nat := Id.run do
 
 /-- `⌊q⌋`. -/
 def ratFloor (q : Rat) : Int :=
-  if q.den == 1 then q.num
-  else if q.num ≥ 0 then q.num / (Int.ofNat q.den)
-  else q.num / (Int.ofNat q.den) - 1
+  q.num / (Int.ofNat q.den)
 
 def ratCeil (q : Rat) : Int := -(ratFloor (-q))
 
@@ -159,8 +160,12 @@ structure EvalCtx where
   aux : Array (String × EvalDef) := #[]
   /-- Functions known only by data points; a call outside the table yields `unknown`. -/
   tables : Array (String × Array (Array Int × Int)) := #[]
+  /-- A caller may supply a value beyond the table, e.g. a known domain extension. -/
+  tableFallback : String → Array Int → Option Int := fun _ _ => none
   /-- Values patched in as base cases, consulted before any body runs. -/
   overrides : Array (Array Int × Int) := #[]
+  /-- When supplied, the caller owns the earlier terms of the recurrence. -/
+  previous : Option (Array Int → Option Int) := none
 deriving Inhabited
 
 structure EvalState where
@@ -172,10 +177,12 @@ deriving Inhabited
 
 abbrev EvalM := ExceptT EvalError (StateM EvalState)
 
-private def tick : EvalM Unit := do
+private def charge (work : Nat) : EvalM Unit := do
   let s ← get
-  if s.steps == 0 then throw .budget
-  set { s with steps := s.steps - 1 }
+  if s.steps < work then throw .budget
+  set { s with steps := s.steps - work }
+
+private def tick : EvalM Unit := charge 1
 
 private def castTo (dst : Ty) (v : Val) : EvalM Val :=
   match dst with
@@ -200,6 +207,10 @@ private def asInt (v : Val) : EvalM Int :=
 
 /-- Arithmetic, evaluated at the type the alternative was chosen at. -/
 private def arith (key : String) (ty : Ty) (expTy : Ty) (a b : Val) : EvalM Val := do
+  if key == "^" then
+    let base := a.toRat
+    let exp ← asInt b
+    charge (exp.natAbs * (1 + max base.num.natAbs.log2 base.den.log2))
   match ty with
   | .nat =>
     let x ← asNat a
@@ -263,15 +274,27 @@ private def unary (key : String) (params : Array Ty) (result : Ty) (v : Val) : E
   | "narrow", .int, .nat => pure (.nat (← asInt v).toNat)
   | "narrow", .rat, .nat => pure (.nat (Interp.ratFloor v.toRat).toNat)
   | "narrow", .rat, .int => pure (.int (Interp.ratFloor v.toRat))
-  | "!", _, _ => pure (.nat (Interp.factorial (← asNat v)))
-  | "!!", _, _ => pure (.nat (Interp.doubleFactorial (← asNat v)))
-  | "fibonacci", _, _ => pure (.nat (Interp.fib (← asNat v)))
-  | "phi", _, _ | "totient", _, _ => pure (.nat (Interp.totient (← asNat v)))
+  | "!", _, _ | "!!", _, _ =>
+    let n ← asNat v
+    charge (n * (1 + n.log2))
+    pure (.nat (if key == "!" then Interp.factorial n else Interp.doubleFactorial n))
+  | "fibonacci", _, _ =>
+    let n ← asNat v
+    charge (n * (1 + n.log2))
+    pure (.nat (Interp.fib n))
+  | "phi", _, _ | "totient", _, _ =>
+    let n ← asNat v
+    charge n
+    pure (.nat (Interp.totient n))
   | k, p, r => throw (.unsupported s!"{k} : {p} → {r}")
 
 private def binary (key : String) (result : Ty) (a b : Val) : EvalM Val := do
   match key with
-  | "binomial" => pure (.nat (Interp.choose (← asNat a) (← asNat b)))
+  | "binomial" | "C" =>
+    let n ← asNat a
+    let k ← asNat b
+    charge (min k (n - k) * (1 + n.log2))
+    pure (.nat (Interp.choose n k))
   | "gcd" =>
     if result == .nat then pure (.nat (Nat.gcd (← asInt a).natAbs (← asInt b).natAbs))
     else pure (.int (Int.ofNat (Nat.gcd (← asInt a).natAbs (← asInt b).natAbs)))
@@ -348,27 +371,44 @@ partial def evalExpr (ctx : EvalCtx) (locals : Array (String × Val)) : TExpr �
   | .node alt args => do
     tick
     if alt.template.startsWith selfToken then
-      castTo alt.result (← callDef ctx locals alt.key ctx.self args)
+      match ctx.previous with
+      | none => castTo alt.result (← callDef ctx locals alt.key ctx.self args ctx.overrides)
+      | some lookup =>
+        let key ← (← args.mapM (evalExpr ctx locals)).mapM asInt
+        let some value := lookup key | throw (.badValue "earlier term unavailable")
+        castTo alt.result (.int value)
     else if let some (_, d) := ctx.aux.find? fun (n, _) => n == alt.key then
-      castTo alt.result (← callDef ctx locals alt.key d args)
+      castTo alt.result (← callDef ctx locals alt.key d args #[])
     else if let some (_, tbl) := ctx.tables.find? fun (n, _) => n == alt.key then
       let vs ← args.mapM (evalExpr ctx locals)
       let key ← vs.mapM asInt
-      match tbl.find? fun (a, _) => a == key with
-      | some (_, v) => castTo alt.result (.int v)
+      let value := (tbl.find? fun (a, _) => a == key).map (·.2)
+      match value.orElse (fun _ => ctx.tableFallback alt.key key) with
+      | some v => castTo alt.result (.int v)
       | none =>
         modify fun s => { s with usedUnknown := true }
         pure (zeroOf alt.result)
+    else if alt.key == "ite" then
+      if isTrue (← evalExpr ctx locals args[0]!) then evalExpr ctx locals args[1]!
+      else evalExpr ctx locals args[2]!
     else if alt.result == .prop then
       -- Short-circuit exactly as Lean's `Decidable` instances do, so a false hypothesis never
       -- evaluates a conclusion that might not be defined there.
       match alt.key with
-      | "∧" =>
+      | "∧" | "and" =>
         if isTrue (← evalExpr ctx locals args[0]!) then evalExpr ctx locals args[1]!
         else pure (ofBool false)
-      | "→" =>
+      | "→" | "implies" =>
         if isTrue (← evalExpr ctx locals args[0]!) then evalExpr ctx locals args[1]!
         else pure (ofBool true)
+      | "or" =>
+        if isTrue (← evalExpr ctx locals args[0]!) then pure (ofBool true)
+        else evalExpr ctx locals args[1]!
+      | "iff" =>
+        let a ← evalExpr ctx locals args[0]!
+        let b ← evalExpr ctx locals args[1]!
+        pure (ofBool (isTrue a == isTrue b))
+      | "not" => pure (ofBool (!isTrue (← evalExpr ctx locals args[0]!)))
       | "pairwise" =>
         let vs ← args.mapM (evalExpr ctx locals)
         pure (ofBool (vs.all fun x => x.toRat == vs[0]!.toRat))
@@ -387,38 +427,38 @@ partial def evalExpr (ctx : EvalCtx) (locals : Array (String × Val)) : TExpr �
           arith alt.key alt.result (alt.params[1]!) vs[0]! vs[1]!
         else binary alt.key alt.result vs[0]! vs[1]!
       | _ => throw (.unsupported s!"{alt.key}/{vs.size}")
-  | .agg kind var lo hi dv _ hiStrict body ty => do
+  | .agg kind var lo hi dv loStrict hiStrict body ty => do
     tick
     if kind == .integral then throw (.notComputable ty)
     let combine := if kind == .prod then "*" else "+"
     let mut acc := if kind == .prod then oneOf ty else zeroOf ty
-    let idxs ← aggIndices ctx locals lo hi dv hiStrict
+    let idxs ← aggIndices ctx locals lo hi dv loStrict hiStrict
     for i in idxs do
       acc ← arith combine ty ty acc (← evalExpr ctx (locals.push (var, .nat i)) body)
     return acc
 
 /-- The values the binder ranges over. -/
 partial def aggIndices (ctx : EvalCtx) (locals : Array (String × Val))
-    (lo hi dv : Option TExpr) (hiStrict : Bool) : EvalM (Array Nat) := do
+    (lo hi dv : Option TExpr) (loStrict hiStrict : Bool) : EvalM (Array Nat) := do
   if let some d := dv then
     let n ← asNat (← evalExpr ctx locals d)
+    charge n
     return Interp.divisors n
   match lo, hi with
   | some l, some h =>
-    let a ← asNat (← evalExpr ctx locals l)
+    let a := (← asNat (← evalExpr ctx locals l)) + (if loStrict then 1 else 0)
     let b ← asNat (← evalExpr ctx locals h)
     let stop := if hiStrict then b else b + 1
-    if stop < a then return #[]
-    -- Each step of the loop is charged, so a runaway range hits the budget.
-    for _ in [0:stop - a] do tick
-    return (Array.range (stop - a)).map fun i => a + i
+    let count := stop - a
+    charge count
+    return (Array.range count).map fun i => a + i
   | _, _ => throw (.notComputable .real)
 
 partial def callDef (ctx : EvalCtx) (locals : Array (String × Val)) (name : String)
-    (d : EvalDef) (args : Array TExpr) : EvalM Val := do
+    (d : EvalDef) (args : Array TExpr) (baseCases : Array (Array Int × Int)) : EvalM Val := do
   let vs ← args.mapM (evalExpr ctx locals)
   let key ← vs.mapM asInt
-  if let some (_, v) := ctx.overrides.find? fun (a, _) => a == key then
+  if let some (_, v) := baseCases.find? fun (a, _) => a == key then
     return ← castTo d.body.ty (.int v)
   let mk := memoKey name key
   if let some v := (← get).memo[mk]? then return v

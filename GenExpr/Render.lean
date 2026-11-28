@@ -63,21 +63,38 @@ partial def render (st : RenderStyle) (ctx : Nat) : TExpr → String
     else if a.result != .nat && a.result.isNumeric && allLiterals e then
       s!"({fill a.template (renderArgs st a args)} : {a.result.render})"
     else paren (a.prec < ctx) (fill a.template (renderArgs st a args))
-  | .agg kind v lo hi dv _ hiStrict body ty =>
+  | .agg kind v lo hi dv loStrict hiStrict body ty =>
     -- A big operator's body extends to the right, so an aggregator used as an operand always
     -- needs parentheses.
-    paren (ctx > 0) (renderAgg st kind v lo hi dv hiStrict body ty)
+    paren (ctx > 0) (renderAgg st kind v lo hi dv loStrict hiStrict body ty)
 
 partial def renderArgs (st : RenderStyle) (a : Alt) (args : Array TExpr) : Array String :=
-  args.mapIdx fun i x => render st (a.argPrec[i]?.getD 1024) x
+  args.mapIdx fun i x =>
+    let ctx := a.argPrec[i]?.getD 1024
+    if a.key == "^" && a.transparent then
+      if i == 0 && a.params[1]? != some .nat && x.isLiteral then
+        s!"({render st 0 x} : {x.ty.render})"
+      else if i == 1 then
+        match x with
+        | .node op _ => render st (if op.key == "neg" then max ctx 76 else ctx) x
+        | _ => render st ctx x
+      else render st ctx x
+    else render st ctx x
 
 partial def renderAgg (st : RenderStyle) (kind : AggKind) (v : String) (lo hi dv : Option TExpr)
-    (hiStrict : Bool) (body : TExpr) (ty : Ty) : String :=
-  -- The body is the rightmost part, so it needs no precedence context of its own.
+    (loStrict hiStrict : Bool) (body : TExpr) (ty : Ty) : String :=
+  let plus : Alt := { key := "+", template := "{0} + {1}", params := #[.nat, .nat],
+                       result := .nat, prec := 65, argPrec := #[65,66] }
+  let lo := if loStrict && kind != .integral then lo.map fun l =>
+      match l with
+      | .lit k _ => .lit (toString (k.toNat!.succ)) .nat
+      | _ => .node plus #[l, .lit "1" .nat]
+    else lo
+  let bodyText := render st (match body with | .agg .. => 0 | _ => 67) body
   match kind, dv, lo, hi with
   | _, some d, _, _ =>
     let sym := if kind == .prod then "∏" else "∑"
-    s!"{sym} {v} ∈ Nat.divisors {render st 1024 d}, {render st 0 body}"
+    s!"{sym} {v} ∈ Nat.divisors {render st 1024 d}, {bodyText}"
   | .integral, none, some l, some h =>
     s!"∫ {v} in ({render st 0 l} : ℝ)..{render st 0 h}, {render st 0 body}"
   | _, none, some l, some h =>
@@ -88,7 +105,7 @@ partial def renderAgg (st : RenderStyle) (kind : AggKind) (v : String) (lo hi dv
                       else s!"Finset.range ({render st 65 h} + 1)"
       | _ => if hiStrict then s!"Finset.Ico {render st 1024 l} {render st 1024 h}"
              else s!"Finset.Icc {render st 1024 l} {render st 1024 h}"
-    s!"{sym} {v} ∈ {set}, {render st 0 body}"
+    s!"{sym} {v} ∈ {set}, {bodyText}"
   | _, none, some l, none =>
     -- Unbounded: reindex from zero rather than guarding inside the body.
     let sym := if kind == .prod then "∏'" else "∑'"
@@ -96,7 +113,7 @@ partial def renderAgg (st : RenderStyle) (kind : AggKind) (v : String) (lo hi dv
       match l with
       | .lit "0" _ => body
       | .lit s _ => substVar v (natPlus (s.toNat!) (.var v .nat)) body
-      | _ => body
+      | _ => substVar v (.node plus #[.var v .nat, l]) body
     s!"{sym} {v} : ℕ, {render st 0 shifted}"
   | _, _, _, _ => s!"«unsupported {kind} over {ty.render}»"
 
@@ -194,6 +211,45 @@ def renderStatement (st : RenderStyle) (t : Typing) : String :=
 
 private def lit (x : Int) : String := if x < 0 then s!"({x})" else toString x
 
+/-- Print recursion through a local function that can only call strictly earlier indices. -/
+def renderEarlier (st : RenderStyle) (t : Typing) (name : String)
+    (baseCases : Array (Int × Int)) (start : Nat) : String :=
+  let var := t.params[0]!.1
+  let body := renderBody st t
+  let fresh := fun stem => ((List.range (body.length + 1)).findSome? fun i =>
+    let candidate := if i == 0 then stem else stem ++ toString i
+    if (body.splitOn candidate).length == 1 && var != candidate then some candidate else none).getD stem
+  let previous := fresh "earlier"
+  let index := fresh "index"
+  let kw := if t.computable then "def" else "noncomputable def"
+  let cases := baseCases.toList.map fun (n, value) => s!"    | {n} => {lit value}"
+  let seed := "\n".intercalate (cases ++ ["    | _ => 0"])
+  let value := body.replace selfToken previous
+  s!"{kw} {name} ({var} : Nat) : {t.ret.render} :=\n" ++
+    s!"  if {var} < {start} then\n    match {var} with\n{seed}\n" ++
+    s!"  else\n    let {previous} ({index} : Nat) := if {index} < {var} then {name} {index} else 0\n" ++
+    s!"    ({value})\ntermination_by {var}"
+
+private def shiftedBody (st : RenderStyle) (t : Typing) (var : String) (start : Nat) : String :=
+  render st 0 (simplifyOffsets var (substVar var (natPlus start (.var var .nat)) t.expr))
+
+/-- A unary natural-indexed function body, including base cases. A recursive caller supplies
+the first index of the rule and all base cases in its domain. The optional catch-all covers
+only indices before the first base case. Self references use `«self»`. -/
+def renderNatFunction (st : RenderStyle) (t : Typing) (baseCases : Array (Int × Int))
+    (recursiveStart : Option Nat := none) : String :=
+  let var := t.params[0]!.1
+  let body := renderBody st t
+  if baseCases.isEmpty && recursiveStart.isNone then s!"fun {var} => {body}"
+  else
+    let arms := baseCases.toList.map fun (arg, value) => s!"  | {arg} => {lit value}"
+    let tail := match recursiveStart with
+      | none => [s!"  | {var} => {body}"]
+      | some start =>
+        let general := s!"  | {var} + {start} => {shiftedBody st t var start}"
+        if (baseCases[0]?.map (·.1)).getD 0 > 0 then [general, "  | _ => 0"] else [general]
+    "fun\n" ++ "\n".intercalate (arms ++ tail)
+
 /-- `if n = 1 then 4 else if … else fallback`, over every parameter. -/
 private def baseChain (names : Array String) (patched : Array (Array Int × Int))
     (fallback : String) : String :=
@@ -237,8 +293,7 @@ def renderDef (st : RenderStyle) (t : Typing) (name : String)
     let general :=
       if b == 0 then s!"  | {v} => {body}"
       else
-        let shifted := simplifyOffsets v (substVar v (natPlus b (.var v .nat)) t.expr)
-        s!"  | {v} + {b} => " ++ (render st 0 shifted).replace selfToken name
+        s!"  | {v} + {b} => " ++ (shiftedBody st t v b).replace selfToken name
     s!"{kw} {name} : {ty}\n" ++ String.intercalate "\n" (arms ++ [general])
   | .wellFounded =>
     let firstGeneral := patched.foldl (fun m (a, _) => max m ((a[0]?.getD 0) + 1)) 0

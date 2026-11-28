@@ -1,6 +1,6 @@
 module
-public import GenExpr.Eval.Interp
-public meta import GenExpr.Eval.Interp
+public import GenExpr.Checkers.Interp
+public meta import GenExpr.Checkers.Interp
 
 /-!
 Checking a candidate against known values.
@@ -14,7 +14,7 @@ Points that time out, or that depend on a value no table knows, never count as f
 just do not count as evidence either, so they lower the success rate.
 
 The policy is written once, in `runPolicy`, over an abstract point evaluator. The interpreter
-here and the Lean backend in `GenExpr.LeanEngine` only differ in how one point is evaluated, so
+here and the Lean backend in `GenExpr.Checkers.LeanEngine` only differ in how one point is evaluated, so
 the two engines cannot drift apart on *what* counts as verified.
 -/
 

@@ -2,7 +2,7 @@ module
 /-!
 Core data types shared by every stage of GenExpr.
 
-Nothing in this module (or in the rest of `GenExpr`, except `GenExpr.Verify`) depends on
+Nothing in this module (or in the rest of `GenExpr`, except `GenExpr.Checkers.Verify`) depends on
 Mathlib or on the OEIS project: the parser is a standalone library.
 -/
 

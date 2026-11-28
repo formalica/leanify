@@ -176,6 +176,17 @@ private def canExtend (ctx : PCtx) (locals : Array String) (lhs : Ast) (pos minP
       || (!rel && t.isOp "!" && factPrec ≥ minPrec)
       || (!rel && juxtPrec ≥ minPrec && (juxtCost ctx locals lhs pos).isSome)
 
+/-- At the same position, readings of the same kind have the same possible next operators and
+extension costs. Keep the cheapest distinct ones in each group before extending them. -/
+private def continuationChoices (ctx : PCtx) (locals : Array String) (minPrec : Nat)
+    (readings : List Res) : List Res :=
+  let groups := readings.foldl (fun (groups : Std.HashMap (Bool × Option Nat) (List Res)) r =>
+    let rel := isRel r.ast
+    let juxt := if !rel && juxtPrec ≥ minPrec then juxtCost ctx locals r.ast r.pos else none
+    let key := (rel, juxt)
+    groups.insert key (r :: groups[key]?.getD [])) {}
+  groups.toArray.toList.flatMap fun (_, rs) => prune ctx.maxPerEnd rs.reverse
+
 mutual
 
 /-- All readings of an expression starting at `pos`, one per end position. -/
@@ -222,6 +233,10 @@ partial def parsePrefix (ctx : PCtx) (locals : Array String) (pos : Nat) : P (Li
       let frac := parts.getD 1 "0"
       return [{ ast := .dec whole frac (ctx.range pos (pos + 1)), pos := pos + 1, cost := 0 }]
     | .ident => parseHead ctx locals pos t
+    | .lbrack =>
+      let choices ← parseArgs ctx locals (pos + 1) .rbrack
+      return choices.map fun (args, after, cost) =>
+        { ast := .app "list" args (ctx.range pos after), pos := after, cost }
     | .lparen =>
       let inner ← parseOperand ctx locals (pos + 1) 0
       return inner.filterMap fun r =>
@@ -249,32 +264,53 @@ partial def parsePrefix (ctx : PCtx) (locals : Array String) (pos : Nat) : P (Li
 `minPrec`. The unextended `lhs` is always among the results — those are the checkpoints. -/
 partial def parseInfix (ctx : PCtx) (locals : Array String) (lhs : Ast)
     (pos cost minPrec : Nat) : P (List Res) := do
-  let stop : Res := { ast := lhs, pos, cost }
+  let first : Res := { ast := lhs, pos, cost }
+  let mut pending : Std.HashMap Nat (List Res) := ({} : Std.HashMap Nat (List Res)).insert pos [first]
+  let mut last := pos
+  let mut out : List Res := []
+  -- Every extension advances the token position. Batch readings that arrive at the same token
+  -- before continuing, so an expression with many ambiguous terms does not multiply into all
+  -- combinations only to be pruned after reaching the end.
+  for i in [pos:ctx.toks.size + 1] do
+    if i > last then break
+    let some readings := pending[i]? | continue
+    pending := pending.erase i
+    let choices := continuationChoices ctx locals minPrec readings
+    out := (prune ctx.maxPerEnd choices).reverse ++ out
+    for r in choices do
+      for next in ← infixSteps ctx locals r.ast i r.cost minPrec do
+        pending := pending.insert next.pos (next :: pending[next.pos]?.getD [])
+        last := max last next.pos
+  return out.reverse
+
+/-- Extend a reading by one operator. -/
+partial def infixSteps (ctx : PCtx) (locals : Array String) (lhs : Ast)
+    (pos cost minPrec : Nat) : P (List Res) := do
   match ctx.tok? pos with
-  | none => return [stop]
+  | none => return []
   | some t =>
-    let mut out : List Res := [stop]
+    let mut out : List Res := []
     let rel := isRel lhs
     if let some (op, lbp, rbp) := infixOp? t then
       if !rel && lbp ≥ minPrec then
         for r in ← parseOperand ctx locals (pos + 1) rbp do
           let node := Ast.bin op lhs r.ast (lhs.span.merge r.ast.span)
-          out := out ++ (← parseInfix ctx locals node r.pos (cost + r.cost) minPrec)
+          out := { ast := node, pos := r.pos, cost := cost + r.cost } :: out
     if let some relop := relOp? t then
       if relPrec ≥ minPrec then
         for r in ← parseOperand ctx locals (pos + 1) (relPrec + 1) do
           let node := Ast.appendRel lhs relop r.ast (lhs.span.merge r.ast.span)
-          out := out ++ (← parseInfix ctx locals node r.pos (cost + r.cost) minPrec)
+          out := { ast := node, pos := r.pos, cost := cost + r.cost } :: out
     if !rel && t.isOp "!" && factPrec ≥ minPrec then
       let k := bangRun ctx pos
       let node := Ast.fact k lhs (lhs.span.merge (ctx.range pos (pos + k)))
-      out := out ++ (← parseInfix ctx locals node (pos + k) cost minPrec)
+      out := { ast := node, pos := pos + k, cost } :: out
     if !rel && juxtPrec ≥ minPrec then
       if let some jc := juxtCost ctx locals lhs pos then
         for r in ← parseOperand ctx locals pos (juxtPrec + 1) do
           let node := Ast.bin .mul lhs r.ast (lhs.span.merge r.ast.span)
-          out := out ++ (← parseInfix ctx locals node r.pos (cost + r.cost + jc) minPrec)
-    return prune ctx.maxPerEnd out
+          out := { ast := node, pos := r.pos, cost := cost + r.cost + jc } :: out
+    return out.reverse
 
 /-- An identifier: aggregator head, subscripted call, plain call, or bare name. -/
 partial def parseHead (ctx : PCtx) (locals : Array String) (pos : Nat) (t : Token) : P (List Res) := do
@@ -282,6 +318,16 @@ partial def parseHead (ctx : PCtx) (locals : Array String) (pos : Nat) (t : Toke
   if let some kind := aggKind? name then
     let aggs ← parseAgg ctx locals pos kind
     if !aggs.isEmpty then return aggs
+    if kind != .integral && ctx.kindAt (pos + 1) == some .lparen then
+      let mut calls := []
+      for body in ← parseOperand ctx locals (pos + 2) 0 do
+        if ctx.kindAt body.pos != some .comma then continue
+        for (bs, stop, cost) in ← parseBinders ctx locals (body.pos + 1) .rparen do
+          if bs.any fun b => b.lo.isNone && b.hi.isNone && b.divisorOf.isNone then continue
+          let sp := ctx.range pos stop
+          let node := bs.foldr (fun b e => Ast.mkAgg kind b e sp) body.ast
+          calls := calls ++ [{ ast := node, pos := stop, cost := body.cost + cost }]
+      if !calls.isEmpty then return prune ctx.maxPerEnd calls
   let cls := ctx.cls.classify locals name
   let subs ← parseSubscript ctx locals (pos + 1)
   let mut out : List Res := []
@@ -363,18 +409,17 @@ partial def parseAtom (ctx : PCtx) (locals : Array String) (pos : Nat) : P (List
   | _ => return []
 
 /-- `( e , e , … )`, also accepting `;` as a separator (`2F1(a,b;c;z)`). `pos` is just past `(`. -/
-partial def parseArgs (ctx : PCtx) (locals : Array String) (pos : Nat) :
+partial def parseArgs (ctx : PCtx) (locals : Array String) (pos : Nat) (closing := TokKind.rparen) :
     P (List (Array Ast × Nat × Nat)) := do
-  if (ctx.kindAt pos) == some .rparen then return [(#[], pos + 1, 0)]
+  if (ctx.kindAt pos) == some closing then return [(#[], pos + 1, 0)]
   let firsts ← parseOperand ctx locals pos 0
   let mut out : List (Array Ast × Nat × Nat) := []
   for r in firsts do
-    match ctx.kindAt r.pos with
-    | some .rparen => out := out ++ [(#[r.ast], r.pos + 1, r.cost)]
-    | some .comma | some .semi =>
-      for (rest, p, c) in ← parseArgs ctx locals (r.pos + 1) do
+    if ctx.kindAt r.pos == some closing then
+      out := out ++ [(#[r.ast], r.pos + 1, r.cost)]
+    else if ctx.kindAt r.pos == some .comma || ctx.kindAt r.pos == some .semi then
+      for (rest, p, c) in ← parseArgs ctx locals (r.pos + 1) closing do
         out := out ++ [(#[r.ast] ++ rest, p, r.cost + c)]
-    | _ => pure ()
   return out.take 8
 
 /-- `Sum_{k=0..n} body`, `sum_(k=0)^n body`, `Sum{k>=1} body`, `integral(x=0)^1 body`. -/
@@ -428,6 +473,13 @@ partial def parseBinders (ctx : PCtx) (locals : Array String) (pos : Nat) (closi
     else if (ctx.kindAt p) == some .comma then
       for (rest, p2, c2) in ← parseBinders ctx locals (p + 1) closing do
         out := out ++ [(#[b] ++ rest, p2, c + c2)]
+      if b.divisorOf.isSome || (b.lo.isSome && b.hi.isSome) then
+        for cond in ← parseOperand ctx (locals.push b.var) (p + 1) 0 do
+          let valid := match cond.ast with
+            | .rel (.ident v _) _ _ => v == b.var
+            | _ => false
+          if valid && (ctx.kindAt cond.pos) == some closing then
+            out := out ++ [(#[{ b with filters := #[cond.ast] }], cond.pos + 1, c + cond.cost)]
   return out.take 4
 
 /-- One binder: `k=0..n`, `k=0`, `k>=1`, `k<=n`, `d|n`, or `0<=k<=n` with the variable in the

@@ -63,7 +63,7 @@ Each of these needs the ones before it to fail first. -/
 -- A084847: `ℕ` and `ℤ` both typecheck and both disagree with the data; only a rational base with
 -- an integer exponent reproduces it.
 #guard body "a(n) = 2*3^n+(n-2)*2^(2n-1)" [1, 4, 18, 86, 418, 2022]
-  == "⌊2 * 3 ^ n + ((n : ℚ) - 2) * 2 ^ (2 * (n : ℤ) - 1)⌋₊"
+  == "⌊2 * 3 ^ n + ((n : ℚ) - 2) * (2 : ℚ) ^ (2 * (n : ℤ) - 1)⌋₊"
 
 #guard body "a(n) = Sum_{k=0..n} k^2" [0, 1, 5, 14, 30, 55]
   == "∑ k ∈ Finset.range (n + 1), k ^ 2"

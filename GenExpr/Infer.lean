@@ -36,10 +36,12 @@ deriving Inhabited
 
 /-- The `k` cheapest readings at each rung of the numeric tower. -/
 structure Table where
-  slots : Array (List Choice) := Array.replicate 5 []
+  slots : Array (List Choice) := Array.replicate 6 []
 deriving Inhabited
 
 namespace Table
+
+private def slot (ty : Ty) : Nat := if ty == .prop then 5 else ty.level
 
 private def best (k : Nat) (xs : List Choice) : List Choice :=
   let sorted := xs.toArray.qsort fun a b =>
@@ -49,11 +51,11 @@ private def best (k : Nat) (xs : List Choice) : List Choice :=
   deduped.toList.take k
 
 def get (t : Table) (ty : Ty) : List Choice :=
-  if ty.isNumeric then t.slots[ty.level]!.toArray.toList else []
+  if ty.isNumeric || ty == .prop then t.slots[slot ty]!.toArray.toList else []
 
 def add (k : Nat) (t : Table) (ty : Ty) (c : Choice) : Table :=
-  if !ty.isNumeric then t
-  else { slots := t.slots.modify ty.level fun l => best k (c :: l) }
+  if !ty.isNumeric && ty != .prop then t
+  else { slots := t.slots.modify (slot ty) fun l => best k (c :: l) }
 
 def isEmpty (t : Table) : Bool := t.slots.all List.isEmpty
 
@@ -66,7 +68,7 @@ def merge (k : Nat) (a b : Table) : Table :=
 /-- Readings usable where a value of type `want` is expected. A reading at a lower type is lifted
 by a cast, unless its top node is an arithmetic operator. -/
 def atMost (t : Table) (want : Ty) (k : Nat) : List Choice :=
-  if !want.isNumeric then [] else
+  if want == .prop then t.get .prop else if !want.isNumeric then [] else
   let lifted := (List.range want.level).flatMap fun lvl =>
     (t.slots[lvl]!).filterMap fun c =>
       if c.transparentTop || c.expr.isLiteral then none
@@ -127,6 +129,21 @@ private def literalTable (k : Nat) (text : String) (tys : List Ty) : Table :=
     t.add k ty { cost := ty.level, computable := ty.isComputable,
                  expr := .lit text ty, transparentTop := false }) {}
 
+private def propChoice (cost : Nat) (e : TExpr) : Choice :=
+  { cost, computable := e.computable, expr := e, transparentTop := false }
+
+/-- The `k` cheapest conjunctions, one reading per conjunct. -/
+private def conjoin (k : Nat) (parts : List (List Choice)) : List Choice :=
+  (kbest k parts).filterMap fun combo =>
+    combo[0]?.map fun first =>
+      let e := combo[1:].toArray.foldl (fun acc c => TExpr.node Builtins.andAlt #[acc, c.expr])
+        first.expr
+      propChoice (combo.foldl (fun s c => s + c.cost) 0) e
+
+/-- Members at least this big are not worth repeating, so an all-equal chain of them is written
+with `List.Pairwise` instead. -/
+private def bigMember : Nat := 5
+
 mutual
 
 partial def infer (ctx : ICtx) (e : Ast) : Table :=
@@ -142,13 +159,20 @@ partial def infer (ctx : ICtx) (e : Ast) : Table :=
       Table.add ctx.k {} ty
         { cost := 0, computable := ty.isComputable, expr := .var n ty, transparentTop := false }
     | none => applyAlts ctx.k (ctx.reg.find n 0) #[]
-  | .app h args _ => applyAlts ctx.k (ctx.reg.find h args.size) (args.map (infer ctx))
+  | .app h args _ =>
+    if ["hypergeom", "hypergeometric"].contains h.toLower then
+      match args with
+      | #[.app "list" upper _, .app "list" lower _, z] =>
+        applyAlts ctx.k #[Builtins.hypergeomAlt upper.size lower.size]
+          ((upper ++ lower |>.push z).map (infer ctx))
+      | _ => {}
+    else applyAlts ctx.k (ctx.reg.find h args.size) (args.map (infer ctx))
   | .bin op l r _ => applyAlts ctx.k (ctx.reg.find op.key 2) #[infer ctx l, infer ctx r]
   | .un .neg x _ => applyAlts ctx.k (ctx.reg.find "neg" 1) #[infer ctx x]
   | .un .abs x _ => applyAlts ctx.k (ctx.reg.find "abs" 1) #[infer ctx x]
   | .fact cnt x _ => inferFact ctx cnt (infer ctx x)
   | .agg kind var lo hi loS hiS dv body _ => inferAgg ctx kind var lo hi loS hiS dv body
-  | .rel .. => {}
+  | .rel .. => (inferProp ctx e).foldl (fun t c => t.add ctx.k .prop c) {}
 
 /-- `n!!` is the double factorial, or two factorials; both readings are offered, the first more
 cheaply. Longer runs can only be iterated factorials. -/
@@ -198,6 +222,45 @@ partial def inferAgg (ctx : ICtx) (kind : AggKind) (var : String) (lo hi : Optio
             loStrict hiStrict c.expr ty
           transparentTop := false }
   return out
+
+/-- The `k` cheapest readings of `l op r`, each side at the same type. -/
+private partial def relReadings (ctx : ICtx) (op : RelOp) (l r : Ast) : List Choice := Id.run do
+  let lt := infer ctx l
+  let rt := infer ctx r
+  let mut out : List Choice := []
+  for t in (Builtins.relSymbol op).2 do
+    for combo in kbest ctx.k [lt.atMost t ctx.k, rt.atMost t ctx.k] do
+      out := out ++ [propChoice (combo[0]!.cost + combo[1]!.cost + t.level)
+        (.node (Builtins.relAlt op t) #[combo[0]!.expr, combo[1]!.expr])]
+  return ((out.toArray.qsort fun a b => a.cost < b.cost).toList).take ctx.k
+
+/-- Readings of a relation chain. `a < b < c` is `a < b ∧ b < c`; an equality chain repeats its
+smallest member, `a(n) = n^2 = n*n` becoming `a n = n ^ 2 ∧ a n = n * n`, unless every member is
+big, in which case all of them are listed once under `List.Pairwise`. -/
+partial def inferProp (ctx : ICtx) : Ast → List Choice
+  | .rel h rest _ =>
+    let items := #[h] ++ rest.map (·.2)
+    let ops := rest.map (·.1)
+    if ops.all (· == .eq) && items.size > 2 then
+      if items.all (astSize · ≥ bigMember) then
+        let tabs := items.map (infer ctx)
+        let byTy := [Ty.nat, .int, .rat, .real, .complex].flatMap fun t =>
+          (kbest ctx.k (tabs.toList.map (·.atMost t ctx.k))).map fun combo =>
+            propChoice (combo.foldl (fun s c => s + c.cost) t.level)
+              (.node (Builtins.pairwiseAlt t items.size) (combo.map (·.expr)))
+        ((byTy.toArray.qsort fun a b => a.cost < b.cost).toList).take ctx.k
+      else
+        let pivot := (List.range items.size).foldl (fun best i =>
+          if astSize items[i]! < astSize items[best]! then i else best) 0
+        let pairs := (List.range items.size).filter (· != pivot) |>.map fun i =>
+          if i < pivot then relReadings ctx .eq items[i]! items[pivot]!
+          else relReadings ctx .eq items[pivot]! items[i]!
+        conjoin ctx.k pairs
+    else
+      conjoin ctx.k ((List.range ops.size).map fun i => relReadings ctx ops[i]! items[i]! items[i+1]!)
+  | e@(.app ..) => (infer ctx e).get .prop
+  | _ => []
+
 
 end
 
@@ -256,31 +319,38 @@ def auxEvalDef (reg : Registry) (k : Nat) (d : Definition) (paramTys : Array Ty)
   else
     let ctx : ICtx := { reg, k, vars := Array.zip d.params paramTys }
     let tab := infer ctx d.body
-    let cands := (tab.types.map fun ty => tab.get ty).flatten.filter (·.computable)
+    let cands := (tab.types.map fun ty => tab.get ty).flatten
     match (cands.toArray.qsort fun a b => a.cost < b.cost)[0]? with
     | some c => some (Array.zip d.params paramTys, normalizeNat c.expr)
     | none => none
+
+/-- A zero-argument helper can be used by a definition of any arity. -/
+private def prepareAux (reg : Registry) (k : Nat) (defs : Array Definition)
+    (indexTy : Ty) : Registry × Array (String × Array (String × Ty) × TExpr) := Id.run do
+  let mut reg := reg
+  let mut helpers := #[]
+  for d in defs do
+    let params := Array.replicate d.params.size indexTy
+    if let some (ps, body) := auxEvalDef reg k d params then
+      let alts := (auxAlts reg k d params).filter (·.result == body.ty)
+      reg := reg.merge (alts.map fun a => { a with computable := body.computable })
+      helpers := helpers.push (d.name, ps, body)
+  return (reg, helpers)
 
 /-- Type one goal at one requested signature, cheapest reading first. -/
 def typeGoal (reg : Registry) (k : Nat) (g : Goal) (want : FnTy) : List Typing := Id.run do
   if want.args.length != g.main.params.size then return []
   let paramTys := want.args.toArray
   -- Aux definitions and the recursive self-reference are ordinary catalogue entries.
-  let mut reg := reg
-  let mut auxDefs : Array (String × Array (String × Ty) × TExpr) := #[]
-  for d in g.aux do
-    reg := { alts := reg.alts ++ auxAlts reg k d paramTys }
-    if let some (ps, body) := auxEvalDef reg k d paramTys then
-      auxDefs := auxDefs.push (d.name, ps, body)
-  if g.main.recursive then
-    reg := reg.add (selfAlt g.main.name want.args want.ret)
+  let (reg, auxDefs) := prepareAux reg k g.aux (paramTys[0]?.getD .nat)
+  let reg := if g.main.recursive then reg.add (selfAlt g.main.name want.args want.ret) else reg
   let ctx : ICtx := { reg, k, vars := Array.zip g.main.params paramTys }
   let tab := infer ctx g.main.body
   let params := Array.zip g.main.params paramTys
   let mk (c : Choice) (from? : Option Ty) : Typing :=
     { name := g.main.name, params, ret := want.ret, expr := normalizeNat c.expr
       cost := c.cost + g.cost
-      computable := c.computable, aux := auxDefs, narrowedFrom := from? }
+      computable := c.computable && c.expr.computable, aux := auxDefs, narrowedFrom := from? }
   let direct := (tab.get want.ret).map (mk · none)
   -- Narrowed readings are always offered, not just as a fallback: a formula may typecheck at the
   -- requested type and still be wrong there, as when a closed form passes through negative
@@ -298,58 +368,6 @@ def typeGoal (reg : Registry) (k : Nat) (g : Goal) (want : FnTy) : List Typing :
 
 /-! ## Statements -/
 
-private def propChoice (cost : Nat) (e : TExpr) : Choice :=
-  { cost, computable := e.computable, expr := e, transparentTop := false }
-
-/-- The `k` cheapest readings of `l op r`, each side at the same type. -/
-private def relReadings (ctx : ICtx) (op : RelOp) (l r : Ast) : List Choice := Id.run do
-  let lt := infer ctx l
-  let rt := infer ctx r
-  let mut out : List Choice := []
-  for t in (Builtins.relSymbol op).2 do
-    for combo in kbest ctx.k [lt.atMost t ctx.k, rt.atMost t ctx.k] do
-      out := out ++ [propChoice (combo[0]!.cost + combo[1]!.cost + t.level)
-        (.node (Builtins.relAlt op t) #[combo[0]!.expr, combo[1]!.expr])]
-  return ((out.toArray.qsort fun a b => a.cost < b.cost).toList).take ctx.k
-
-/-- The `k` cheapest conjunctions, one reading per conjunct. -/
-private def conjoin (k : Nat) (parts : List (List Choice)) : List Choice :=
-  (kbest k parts).filterMap fun combo =>
-    combo[0]?.map fun first =>
-      let e := combo[1:].toArray.foldl (fun acc c => TExpr.node Builtins.andAlt #[acc, c.expr])
-        first.expr
-      propChoice (combo.foldl (fun s c => s + c.cost) 0) e
-
-/-- Members at least this big are not worth repeating, so an all-equal chain of them is written
-with `List.Pairwise` instead. -/
-private def bigMember : Nat := 5
-
-/-- Readings of a relation chain. `a < b < c` is `a < b ∧ b < c`; an equality chain repeats its
-smallest member, `a(n) = n^2 = n*n` becoming `a n = n ^ 2 ∧ a n = n * n`, unless every member is
-big, in which case all of them are listed once under `List.Pairwise`. -/
-def inferProp (ctx : ICtx) : Ast → List Choice
-  | .rel h rest _ =>
-    let items := #[h] ++ rest.map (·.2)
-    let ops := rest.map (·.1)
-    if ops.all (· == .eq) && items.size > 2 then
-      if items.all (astSize · ≥ bigMember) then
-        let tabs := items.map (infer ctx)
-        let byTy := [Ty.nat, .int, .rat, .real, .complex].flatMap fun t =>
-          (kbest ctx.k (tabs.toList.map (·.atMost t ctx.k))).map fun combo =>
-            propChoice (combo.foldl (fun s c => s + c.cost) t.level)
-              (.node (Builtins.pairwiseAlt t items.size) (combo.map (·.expr)))
-        ((byTy.toArray.qsort fun a b => a.cost < b.cost).toList).take ctx.k
-      else
-        let pivot := (List.range items.size).foldl (fun best i =>
-          if astSize items[i]! < astSize items[best]! then i else best) 0
-        let pairs := (List.range items.size).filter (· != pivot) |>.map fun i =>
-          if i < pivot then relReadings ctx .eq items[i]! items[pivot]!
-          else relReadings ctx .eq items[pivot]! items[i]!
-        conjoin ctx.k pairs
-    else
-      conjoin ctx.k ((List.range ops.size).map fun i => relReadings ctx ops[i]! items[i]! items[i+1]!)
-  | _ => []
-
 /-- A guard such as `n > 1`, as a hypothesis on the bound variable. -/
 private def guardExpr (reg : Registry) (g : Guard) (t : Ty) : Option TExpr :=
   if !t.isNumeric || (t == .nat && g.bound < 0) then none
@@ -363,16 +381,18 @@ private def guardExpr (reg : Registry) (g : Guard) (t : Ty) : Option TExpr :=
 
 /-- Type one statement with its variables at `want.args`, cheapest reading first. Guards become
 hypotheses, so `a(n) > 0 for n > 1` reads `∀ n : ℕ, n > 1 → a n > 0`. -/
-def typeProp (reg : Registry) (k : Nat) (g : PropGoal) (want : FnTy) : List Typing := Id.run do
+def typeProp (reg : Registry) (k : Nat) (g : PropGoal) (want : FnTy)
+    (defs : Array Definition := #[]) : List Typing := Id.run do
   if want.args.length != g.vars.size then return []
   let params := Array.zip g.vars want.args.toArray
+  let (reg, aux) := prepareAux reg k defs (params[0]?.map (·.2) |>.getD .nat)
   let ctx : ICtx := { reg, k, vars := params }
   let hyps := g.guards.filterMap fun gd =>
     (params.find? (·.1 == gd.var)).bind fun (_, t) => guardExpr reg gd t
   return (inferProp ctx g.rel).map fun c =>
     let body := hyps.foldr (fun h acc => TExpr.node Builtins.impAlt #[h, acc]) c.expr
     { name := "statement", params, ret := .prop, expr := body, cost := c.cost + g.cost
-      computable := body.computable }
+      computable := body.computable, aux }
 
 end
 end GenExpr

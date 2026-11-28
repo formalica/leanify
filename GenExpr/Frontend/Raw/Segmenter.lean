@@ -123,14 +123,17 @@ structure Scan where
   all : Array Segment
 deriving Inhabited
 
-/-- Tokenize, prescan, parse from every position, and pick the best cover. -/
-def scan (cls : Classifier) (cfg : SegConfig) (s : String) : Scan :=
-  let input := Input.ofString s
-  let toks := Lexer.tokenize input
+/-- Prescan, parse from every position, and pick the best cover of an already tokenized input. -/
+def scanTokens (cls : Classifier) (cfg : SegConfig) (input : Input) (toks : Array Token) : Scan :=
   let cls := { cls with prescan := Prescan.run toks }
   let ctx : PCtx := { inp := input, toks, cls }
   let all := candidates ctx cfg
   { input, toks, cls, chosen := cover all toks.size, all }
+
+/-- Tokenize, prescan, parse from every position, and pick the best cover. -/
+def scan (cls : Classifier) (cfg : SegConfig) (s : String) : Scan :=
+  let input := Input.ofString s
+  scanTokens cls cfg input (Lexer.tokenize input)
 
 end
 end GenExpr.Raw

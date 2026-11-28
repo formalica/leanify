@@ -1,6 +1,6 @@
 module
-public import GenExpr.LeanEngine
-public meta import GenExpr.LeanEngine
+public import GenExpr.Checkers.LeanEngine
+public meta import GenExpr.Checkers.LeanEngine
 
 /-!
 The public entry point.

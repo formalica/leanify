@@ -142,6 +142,12 @@ trailing `+ 1` lands outside the sum. -/
 #guard full [] "(1+2*x^4)/((1-x^3)*(1-x-x^2))"
   == "((1 + (2 * (x ^ 4))) / ((1 - (x ^ 3)) * ((1 - x) - (x ^ 2))))"
 
+-- Repeated ambiguous calls must not expand into every combination before the end of the sum.
+#guard
+  let input := String.intercalate " + " (List.replicate 32 "zeta(2)^2")
+  let (_, toks, readings) := parseAll {} input
+  readings.any (·.pos == toks.size)
+
 /-! ### Spans are byte offsets into the original text -/
 
 #guard fullSpan [] "n+1" == "0..3"

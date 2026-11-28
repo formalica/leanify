@@ -104,11 +104,14 @@ structure BinderSpec where
   loStrict : Bool := false
   hiStrict : Bool := false
   divisorOf : Option Ast := none
+  filters : Array Ast := #[]
 deriving Repr, Inhabited, BEq
 
 namespace Ast
 
 def mkAgg (kind : AggKind) (b : BinderSpec) (body : Ast) (sp : Span) : Ast :=
+  let empty := .num (if kind == .prod then 1 else 0) sp
+  let body := b.filters.foldr (fun p term => .app "ite" #[p, term, empty] sp) body
   .agg kind b.var b.lo b.hi b.loStrict b.hiStrict b.divisorOf body sp
 
 def binder? : Ast → Option BinderSpec
