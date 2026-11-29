@@ -37,6 +37,27 @@ structure Program where
   entry : Function
   helpers : Array Function := #[]
 
+/-- Operations whose evaluation is far more expensive than an arithmetic step. -/
+def expensiveOps : List String :=
+  ["cos", "sin", "tan", "cosh", "sinh", "tanh", "exp", "log", "realLog", "logb",
+   "realSqrt", "asin", "acos", "atan", "asinh", "acosh", "atanh", "gamma", "realGamma",
+   "zeta", "realZeta", "digamma", "realPow", "bernoulli"]
+
+/-- Whether the expression may call an expensive transcendental operation. Cheap integer and
+rational recurrences keep the unbounded evaluation; only such calls get a work budget. -/
+partial def Expr.heavy : Expr → Bool
+  | .int _ | .var _ => false
+  | .op key args => expensiveOps.contains key || args.any Expr.heavy
+  | .call _ args => args.any Expr.heavy
+  | .bind _ a b => Expr.heavy a || Expr.heavy b
+  | .branch a b c => Expr.heavy a || Expr.heavy b || Expr.heavy c
+  | .range _ _ a b c => Expr.heavy a || Expr.heavy b || Expr.heavy c
+  | .divisors _ _ a b => Expr.heavy a || Expr.heavy b
+  | .integral _ a b c => Expr.heavy a || Expr.heavy b || Expr.heavy c
+  | .weightedSum _ _ a b => Expr.heavy a || Expr.heavy b
+
+def Program.heavy (p : Program) : Bool := p.entry.body.heavy || p.helpers.any (·.body.heavy)
+
 /-- Values supplied by the caller, for example the known part of an OEIS table. -/
 abbrev Lookup := String → Array Int → Option Int
 
@@ -131,9 +152,15 @@ private def unaryOp (key : String) (a : Number) (prec : UInt32) : Eval Number :=
   for (name, op) in [("sec", "cos"), ("csc", "sin"), ("cot", "tan"),
       ("sech", "cosh"), ("csch", "sinh"), ("coth", "tanh")] do
     if key == name then
+      spend 20
       let some b := unary op a prec | throw s!"cannot decide {op}"
       let some v := binary "div" (integer 1) b prec | throw s!"cannot decide {key}"
       return v
+  -- A transcendental evaluation with argument reduction costs far more than an arithmetic step.
+  if ["cos", "sin", "tan", "cosh", "sinh", "tanh", "exp", "log", "realLog", "logb",
+      "realSqrt", "asin", "acos", "atan", "asinh", "acosh", "atanh", "gamma", "realGamma",
+      "zeta", "realZeta", "digamma", "realPow", "bernoulli"].contains key then
+    spend 20
   let some v := unary key a prec | throw s!"cannot decide {key}"
   return v
 
@@ -195,6 +222,9 @@ private def chebyshev (secondKind : Bool) (index x : Number) (prec : UInt32) : E
   if negative then fieldOp "mul" (integer (-1)) cur prec else return cur
 
 private def binaryOp (key : String) (a b : Number) (prec : UInt32) : Eval Number := do
+  if key == "pow" then
+    if let some n := b.toInt? then spend (1 + n.natAbs.log2) else spend 20
+  if key == "realPow" then spend 20
   if key == "∣" then
     let some x := a.toInt? | throw "expected an integer divisor"
     let some y := b.toInt? | throw "expected an integer dividend"
@@ -469,6 +499,14 @@ def Program.evaluate (p : Program) (args : Array Int) (lookup : Lookup := fun _ 
   (applyFunction p lookup 0 p.entry (args.map integer) (some args)).run.run'
     { config, remaining := config.budget }
 
+/-- `evaluate` together with the work it spent, so a caller checking many points can share one
+budget over all of them. -/
+def Program.evaluateSpent (p : Program) (args : Array Int) (lookup : Lookup := fun _ _ => none)
+    (config : Config := {}) : Except String Number × Nat :=
+  let (result, state) := (applyFunction p lookup 0 p.entry (args.map integer) (some args)).run.run
+    { config, remaining := config.budget }
+  (result, config.budget - state.remaining)
+
 /-- A pass is exact equality. A nonzero error bound enclosing the expected value is undecided. -/
 def Program.check (p : Program) (args : Array Int) (expected : Int)
     (lookup : Lookup := fun _ _ => none) (config : Config := {}) : Verdict := Id.run do
@@ -484,6 +522,25 @@ def Program.check (p : Program) (args : Array Int) (expected : Int)
       | 1 => return .mismatch got.toInt?
       | _ => pure ()
   return .unknown reason
+
+/-- `check` together with the total work spent over its precision retries. -/
+def Program.checkSpent (p : Program) (args : Array Int) (expected : Int)
+    (lookup : Lookup := fun _ _ => none) (config : Config := {}) : Verdict × Nat := Id.run do
+  let mut reason := "equality undecided"
+  let mut spent := 0
+  for precision in #[config.precision, config.precision * 2, config.precision * 4] do
+    let (result, cost) := p.evaluateSpent args lookup { config with precision }
+    spent := spent + cost
+    match result with
+    | .error e =>
+      reason := e
+      if !(e.startsWith "cannot decide" || e.endsWith "undecided") then return (.unknown e, spent)
+    | .ok got =>
+      match equal got (integer expected) with
+      | 0 => return (.pass, spent)
+      | 1 => return (.mismatch got.toInt?, spent)
+      | _ => pure ()
+  return (.unknown reason, spent)
 
 end
 end RealArithmetic

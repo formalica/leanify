@@ -543,6 +543,8 @@ private def conditionAlts : Array Alt :=
       prec := 25, argPrec := #[26, 25] },
     { key := "not", template := "¬ {0}", params := #[.prop], result := .prop,
       prec := 40, argPrec := #[40] },
+    -- `n in Z` and `for all n` state no restriction on a natural index; `True` is the hypothesis.
+    { key := "True", template := "True", params := #[], result := .prop, prec := 1024 },
     fn "isprime" "Nat.Prime {0}" #[.nat] .prop (imports := #["Mathlib.Data.Nat.Prime.Defs"])
   ] ++ (tower.map (fun t =>
     { key := "ite", template := "if {0} then {1} else {2}", params := #[.prop, t, t], result := t,
