@@ -1,6 +1,6 @@
 name = "Leanify"
 version = "0.1.0"
-defaultTargets = ["GenExpr", "GenExprTests"]
+defaultTargets = ["GenExpr", "GenExprTests", "WolframFuncs", "wolfram2lean"]
 
 [leanOptions]
 pp.unicode.fun = true
@@ -20,7 +20,19 @@ globs = ["GenExpr", "GenExpr.+"]
 name = "GenExprTests"
 globs = ["GenExprTests", "GenExprTests.+"]
 
+# Lean counterparts of the Wolfram Language functions; statements translated by the Wolfram
+# frontend import `WolframFuncs`. Unlike `GenExpr`, this library depends on Mathlib.
+[[lean_lib]]
+name = "WolframFuncs"
+globs = ["WolframFuncs", "WolframFuncs.+"]
+
 [[lean_exe]]
 name = "genexpr-test"
 root = "GenExprTests.Main"
+supportInterpreter = true
+
+# Translates Wolfram Language `InputForm` statements into Lean propositions.
+[[lean_exe]]
+name = "wolfram2lean"
+root = "WolframCli.Main"
 supportInterpreter = true

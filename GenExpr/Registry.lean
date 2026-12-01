@@ -45,6 +45,9 @@ structure Alt where
   argPrec : Array Nat := #[]
   /-- Tie-breaker between alternatives with the same types. -/
   bias : Nat := 0
+  /-- The template is notation that elaborates at whatever type is expected (`|x|`, `max`), so a
+  cast of the result must pin the type the result has. -/
+  generic : Bool := false
 deriving Inhabited, Repr, BEq
 
 namespace Alt
@@ -223,25 +226,45 @@ Relations, conjunction and implication are alternatives with result type `prop`.
 on demand by `GenExpr.Infer` rather than listed in `standard`, since a relation is never an
 operand of arithmetic. -/
 
-/-- The Lean symbol of a relation, and the types it is decidable at. -/
+/-- The Lean symbol of a relation, and the types it is stated at. An order on `ℂ` is
+`ComplexOrder`, under which `a < b` also says that `a` and `b` have the same imaginary part —
+so comparing with a real number states that the other side is real. -/
 def relSymbol : RelOp → String × List Ty
   | .eq => ("=", [.nat, .int, .rat, .real, .complex])
   | .ne => ("≠", [.nat, .int, .rat, .real, .complex])
-  | .lt => ("<", [.nat, .int, .rat, .real])
-  | .le => ("≤", [.nat, .int, .rat, .real])
-  | .gt => (">", [.nat, .int, .rat, .real])
-  | .ge => ("≥", [.nat, .int, .rat, .real])
+  | .lt => ("<", [.nat, .int, .rat, .real, .complex])
+  | .le => ("≤", [.nat, .int, .rat, .real, .complex])
+  | .gt => (">", [.nat, .int, .rat, .real, .complex])
+  | .ge => ("≥", [.nat, .int, .rat, .real, .complex])
   | .divides => ("∣", [.nat, .int])
+
+private def isOrder : RelOp → Bool
+  | .lt | .le | .gt | .ge => true
+  | _ => false
 
 /-- `l op r` with both sides at `t`. -/
 def relAlt (op : RelOp) (t : Ty) : Alt :=
   let sym := (relSymbol op).1
+  let complexOrder := t == .complex && isOrder op
   { key := sym, template := "{0} " ++ sym ++ " {1}", params := #[t, t], result := .prop
-    computable := t.isComputable, prec := 50, argPrec := #[51, 51] }
+    computable := t.isComputable, prec := 50, argPrec := #[51, 51]
+    bias := if complexOrder then 4 else 0
+    opens := if complexOrder then #["ComplexOrder"] else #[] }
 
 def andAlt : Alt :=
   { key := "∧", template := "{0} ∧ {1}", params := #[.prop, .prop], result := .prop
     prec := 35, argPrec := #[36, 35] }
+
+def notAlt : Alt :=
+  { key := "¬", template := "¬{0}", params := #[.prop], result := .prop, prec := 40
+    argPrec := #[40] }
+
+/-- `p₀ ∧ … ∧ pₙ` or `p₀ ∨ … ∨ pₙ` as one node; a nested connective is always
+parenthesized, so `a ∨ (b ∧ c)` never relies on precedence to be read correctly. -/
+def connectiveAlt (sym : String) (prec n : Nat) : Alt :=
+  { key := sym
+    template := String.intercalate s!" {sym} " ((List.range n).map fun i => s!"\{{i}}")
+    params := Array.replicate n .prop, result := .prop, prec, argPrec := Array.replicate n 36 }
 
 def impAlt : Alt :=
   { key := "→", template := "{0} → {1}", params := #[.prop, .prop], result := .prop
@@ -254,6 +277,56 @@ def pairwiseAlt (t : Ty) (n : Nat) : Alt :=
       String.intercalate ", " ((List.range n).map fun i => s!"\{{i}}") ++ "]"
     params := Array.replicate n t, result := .prop, computable := t.isComputable
     prec := 1023, argPrec := Array.replicate n 0 }
+
+/-! ## Lists and binders -/
+
+/-- The type of a list argument with elements of type `t`. -/
+def listTy (t : Ty) (multiset : Bool) : Ty :=
+  .other ((if multiset then "Multiset " else "List ") ++ t.render)
+
+/-- A literal list of `n` elements, as a `List` or as a `Multiset`. -/
+def listAlt (t : Ty) (n : Nat) (multiset : Bool) : Alt :=
+  let elems := String.intercalate ", " ((List.range n).map fun i => s!"\{{i}}")
+  { key := "list"
+    template :=
+      if multiset then (if n == 0 then "∅" else "{" ++ elems ++ "}") else "[" ++ elems ++ "]"
+    params := Array.replicate n t, result := listTy t multiset, computable := false
+    prec := 1024, argPrec := Array.replicate n 0 }
+
+/-- `deriv (fun v => b) v` over the field `field`, or `iteratedDeriv n (fun v => b) v`; the
+result has the type of the body. -/
+def derivAlt (field result : Ty) (iterated : Bool) : Alt :=
+  { key := "deriv"
+    template := if iterated then "iteratedDeriv {0} (fun {V} => {b}) {v}"
+                else "deriv (fun {V} => {b}) {v}"
+    params := if iterated then #[.nat] else #[], result, computable := false
+    imports := #["Mathlib.Analysis.Calculus.IteratedDeriv.Defs"]
+    prec := 1023, argPrec := if iterated then #[1024] else #[], bias := field.level }
+
+/-- `fun v => b` is analytic at `v`, over the field the variable ranges over. -/
+def analyticAlt : Alt :=
+  { key := "AnalyticAt", template := "AnalyticAt {T} (fun {V} => {b}) {v}", params := #[]
+    result := .prop, computable := false, imports := #["Mathlib.Analysis.Analytic.Basic"]
+    prec := 1023 }
+
+/-- `e ∈ S` for `e` of type `t`; `True` when the type already says so, `none` when it cannot
+hold or cannot be stated. -/
+def elemAlt (dom : NumSet) (t : Ty) : Option Alt :=
+  let trivial : Alt := { key := "True", template := "True", params := #[], result := .prop }
+  let mk (template : String) (prec := 1023) (argPrec := 1024) : Alt :=
+    { key := "∈", template, params := #[t], result := .prop, computable := false, prec
+      argPrec := #[argPrec] }
+  match dom with
+  | .complexes => some trivial
+  | .integers =>
+    if t.le .int then some trivial else some (mk "∃ k' : ℤ, {0} = k'" 25 51)
+  | .rationals =>
+    if t.le .rat then some trivial else some (mk "∃ q' : ℚ, {0} = q'" 25 51)
+  | .reals =>
+    if t.le .real then some trivial else some (mk "{0}.im = 0" 50)
+  | .primes =>
+    if t == .nat then some (mk "Nat.Prime {0}")
+    else some (mk "∃ p' : ℕ, Nat.Prime p' ∧ {0} = p'" 25 51)
 
 /-- Modules providing the notation (`ℕ`, `ℚ`, …) and arithmetic instances a type needs. -/
 def typeImports : Ty → Array String

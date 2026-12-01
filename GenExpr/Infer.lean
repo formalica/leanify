@@ -34,9 +34,11 @@ structure Choice where
   transparentTop : Bool
 deriving Inhabited
 
-/-- The `k` cheapest readings at each rung of the numeric tower. -/
+/-- The `k` cheapest readings at each rung of the numeric tower, and at each non-numeric type a
+reading has (such as `List ℂ`). -/
 structure Table where
   slots : Array (List Choice) := Array.replicate 5 []
+  extra : Array (Ty × List Choice) := #[]
 deriving Inhabited
 
 namespace Table
@@ -49,24 +51,31 @@ private def best (k : Nat) (xs : List Choice) : List Choice :=
   deduped.toList.take k
 
 def get (t : Table) (ty : Ty) : List Choice :=
-  if ty.isNumeric then t.slots[ty.level]!.toArray.toList else []
+  if ty.isNumeric then t.slots[ty.level]!.toArray.toList
+  else ((t.extra.find? (·.1 == ty)).map (·.2)).getD []
 
 def add (k : Nat) (t : Table) (ty : Ty) (c : Choice) : Table :=
-  if !ty.isNumeric then t
-  else { slots := t.slots.modify ty.level fun l => best k (c :: l) }
+  if ty == .prop then t
+  else if !ty.isNumeric then
+    match t.extra.findIdx? (·.1 == ty) with
+    | some i => { t with extra := t.extra.modify i fun (y, l) => (y, best k (c :: l)) }
+    | none => { t with extra := t.extra.push (ty, [c]) }
+  else { t with slots := t.slots.modify ty.level fun l => best k (c :: l) }
 
-def isEmpty (t : Table) : Bool := t.slots.all List.isEmpty
+def isEmpty (t : Table) : Bool := t.slots.all List.isEmpty && t.extra.all (·.2.isEmpty)
 
 def types (t : Table) : List Ty :=
-  [Ty.nat, .int, .rat, .real, .complex].filter fun ty => !(t.get ty).isEmpty
+  [Ty.nat, .int, .rat, .real, .complex].filter (fun ty => !(t.get ty).isEmpty) ++
+    (t.extra.filter (!·.2.isEmpty)).toList.map (·.1)
 
 def merge (k : Nat) (a b : Table) : Table :=
-  { slots := (Array.zip a.slots b.slots).map fun (x, y) => best k (x ++ y) }
+  let slots := (Array.zip a.slots b.slots).map fun (x, y) => best k (x ++ y)
+  b.extra.foldl (fun t (ty, cs) => cs.foldl (fun t c => t.add k ty c) t) { a with slots }
 
 /-- Readings usable where a value of type `want` is expected. A reading at a lower type is lifted
-by a cast, unless its top node is an arithmetic operator. -/
+by a cast, unless its top node is an arithmetic operator. Non-numeric types are never cast. -/
 def atMost (t : Table) (want : Ty) (k : Nat) : List Choice :=
-  if !want.isNumeric then [] else
+  if !want.isNumeric then best k (t.get want) else
   let lifted := (List.range want.level).flatMap fun lvl =>
     (t.slots[lvl]!).filterMap fun c =>
       if c.transparentTop || c.expr.isLiteral then none
@@ -89,8 +98,9 @@ deriving Inhabited
 
 namespace ICtx
 
+/-- The innermost binding wins, so a binder shadows a parameter of the same name. -/
 def varTy? (ctx : ICtx) (n : String) : Option Ty :=
-  (ctx.vars.find? fun (v, _) => v == n).map (·.2)
+  ctx.vars.foldl (fun acc (v, t) => if v == n then some t else acc) none
 
 def bind (ctx : ICtx) (n : String) (t : Ty) : ICtx := { ctx with vars := ctx.vars.push (n, t) }
 
@@ -148,7 +158,42 @@ partial def infer (ctx : ICtx) (e : Ast) : Table :=
   | .un .abs x _ => applyAlts ctx.k (ctx.reg.find "abs" 1) #[infer ctx x]
   | .fact cnt x _ => inferFact ctx cnt (infer ctx x)
   | .agg kind var lo hi loS hiS dv body _ => inferAgg ctx kind var lo hi loS hiS dv body
-  | .rel .. => {}
+  | .list xs _ => inferList ctx xs
+  | .deriv var order body _ => inferDeriv ctx var order body
+  | .rel .. | .logic .. | .elem .. | .analytic .. => {}
+
+/-- A list of complex numbers, read both as a `List ℂ` and as a `Multiset ℂ`; the function
+receiving it decides which. -/
+partial def inferList (ctx : ICtx) (xs : Array Ast) : Table := Id.run do
+  let perElem := xs.toList.map fun x => (infer ctx x).atMost .complex ctx.k
+  if perElem.any List.isEmpty then return {}
+  let mut out : Table := {}
+  for multiset in [false, true] do
+    let alt := Builtins.listAlt .complex xs.size multiset
+    for combo in kbest ctx.k perElem do
+      out := out.add ctx.k alt.result
+        { cost := combo.foldl (fun c x => c + x.cost) 0, computable := false
+          expr := .node alt (combo.map (·.expr)), transparentTop := false }
+  return out
+
+/-- `d/dv body`, or its `n`-th iterate. The variable must range over a field: over `ℂ` the body
+is complex, over `ℝ` it may be real or complex. -/
+partial def inferDeriv (ctx : ICtx) (var : String) (order : Option Ast) (body : Ast) : Table :=
+  Id.run do
+  let some vt := ctx.varTy? var | return {}
+  if vt != .real && vt != .complex then return {}
+  let ord : Option (List Choice) := order.map fun o => (infer ctx o).atMost .nat ctx.k
+  if ord.any List.isEmpty then return {}
+  let ordC := ord.bind List.head?
+  let bodyTab := infer ctx body
+  let mut out : Table := {}
+  for rt in (if vt == .complex then [Ty.complex] else [.real, .complex]) do
+    let alt := Builtins.derivAlt vt rt ordC.isSome
+    for c in bodyTab.atMost rt ctx.k do
+      out := out.add ctx.k rt
+        { cost := c.cost + 2 + (ordC.map (·.cost)).getD 0, computable := false
+          expr := .bind alt var vt (ordC.map (·.expr)).toArray c.expr, transparentTop := false }
+  return out
 
 /-- `n!!` is the double factorial, or two factorials; both readings are offered, the first more
 cheaply. Longer runs can only be iterated factorials. -/
@@ -167,19 +212,23 @@ partial def inferFact (ctx : ICtx) (cnt : Nat) (arg : Table) : Table := Id.run d
 
 partial def inferAgg (ctx : ICtx) (kind : AggKind) (var : String) (lo hi : Option Ast)
     (loStrict hiStrict : Bool) (dv : Option Ast) (body : Ast) : Table := Id.run do
-  -- An integral ranges over the reals; every other binder is a natural index.
-  let binderTy := if kind == .integral then Ty.real else Ty.nat
-  let boundAt (a : Option Ast) : Option (List Choice) :=
-    a.map fun x => (infer ctx x).atMost binderTy ctx.k
-  let loCs := boundAt lo
-  let hiCs := boundAt hi
-  let dvCs := boundAt dv
-  if [loCs, hiCs, dvCs].any (fun c => match c with | some l => l.isEmpty | none => false) then
-    return {}
+  let boundAt (t : Ty) (a : Option Ast) : Option (List Choice) :=
+    a.map fun x => (infer ctx x).atMost t ctx.k
+  let feasible (cs : List (Option (List Choice))) : Bool :=
+    !cs.any (fun c => match c with | some l => l.isEmpty | none => false)
+  -- An integral ranges over the reals. A sum or product ranges over the naturals when its lower
+  -- bound is one; an upper bound that is only an integer is then cut off with `toNat`. With a
+  -- lower bound that may be negative, or no bounds at all, the index is an integer.
+  let settings : List (Ty × Ty) :=
+    if kind == .integral then [(.real, .real)]
+    else if lo.isNone && hi.isNone && dv.isNone then [(.int, .int)]
+    else [(.nat, .nat), (.nat, .int), (.int, .int)]
+  let some (binderTy, hiTy) := settings.find? (fun (b, h) =>
+      feasible [boundAt b lo, boundAt h hi, boundAt b dv]) | return {}
   let pick (c : Option (List Choice)) : Option Choice := c.bind List.head?
-  let loC := pick loCs
-  let hiC := pick hiCs
-  let dvC := pick dvCs
+  let loC := pick (boundAt binderTy lo)
+  let hiC := pick (boundAt hiTy hi)
+  let dvC := pick (boundAt binderTy dv)
   let boundCost := (#[loC, hiC, dvC].filterMap id).foldl (fun acc c => acc + c.cost) 0
   let bodyTab := infer (ctx.bind var binderTy) body
   let finite := hiC.isSome || dvC.isSome
@@ -190,7 +239,8 @@ partial def inferAgg (ctx : ICtx) (kind : AggKind) (var : String) (lo hi : Optio
   let mut out : Table := {}
   for ty in allowed do
     for c in bodyTab.get ty do
-      let evaluable := finite && kind != .integral && ty.isComputable && c.computable
+      let evaluable := finite && kind != .integral && ty.isComputable && c.computable &&
+        binderTy == .nat && hiTy == .nat
       out := out.add ctx.k ty
         { cost := c.cost + boundCost + ty.level + (if evaluable then 0 else 4)
           computable := evaluable
@@ -307,9 +357,10 @@ private def relReadings (ctx : ICtx) (op : RelOp) (l r : Ast) : List Choice := I
   let rt := infer ctx r
   let mut out : List Choice := []
   for t in (Builtins.relSymbol op).2 do
+    let alt := Builtins.relAlt op t
     for combo in kbest ctx.k [lt.atMost t ctx.k, rt.atMost t ctx.k] do
-      out := out ++ [propChoice (combo[0]!.cost + combo[1]!.cost + t.level)
-        (.node (Builtins.relAlt op t) #[combo[0]!.expr, combo[1]!.expr])]
+      out := out ++ [propChoice (combo[0]!.cost + combo[1]!.cost + t.level + alt.bias)
+        (.node alt #[combo[0]!.expr, combo[1]!.expr])]
   return ((out.toArray.qsort fun a b => a.cost < b.cost).toList).take ctx.k
 
 /-- The `k` cheapest conjunctions, one reading per conjunct. -/
@@ -320,14 +371,35 @@ private def conjoin (k : Nat) (parts : List (List Choice)) : List Choice :=
         first.expr
       propChoice (combo.foldl (fun s c => s + c.cost) 0) e
 
+/-- Like `conjoin`, for any right-associative connective. -/
+private def combine (k : Nat) (alt : Alt) (parts : List (List Choice)) : List Choice :=
+  (kbest k parts).filterMap fun combo =>
+    combo.back?.map fun last =>
+      let e := combo.pop.foldr (fun c acc => TExpr.node alt #[c.expr, acc]) last.expr
+      propChoice (combo.foldl (fun s c => s + c.cost) 0) e
+
+/-- `e ∈ S`. Membership that the type already guarantees, such as an integer-valued `e` being an
+integer, reads `True`; otherwise the witness is spelled out at the type `e` has. -/
+private def elemReadings (ctx : ICtx) (e : Ast) (dom : NumSet) : List Choice := Id.run do
+  let tab := infer ctx e
+  let mut out : List Choice := []
+  for t in [Ty.nat, .int, .rat, .real, .complex] do
+    for c in tab.get t do
+      match Builtins.elemAlt dom t with
+      | some alt =>
+        let args := if alt.params.isEmpty then #[] else #[c.expr]
+        out := out ++ [propChoice (c.cost + t.level) (.node alt args)]
+      | none => pure ()
+  return ((out.toArray.qsort fun a b => a.cost < b.cost).toList).take ctx.k
+
 /-- Members at least this big are not worth repeating, so an all-equal chain of them is written
 with `List.Pairwise` instead. -/
 private def bigMember : Nat := 5
 
-/-- Readings of a relation chain. `a < b < c` is `a < b ∧ b < c`; an equality chain repeats its
-smallest member, `a(n) = n^2 = n*n` becoming `a n = n ^ 2 ∧ a n = n * n`, unless every member is
-big, in which case all of them are listed once under `List.Pairwise`. -/
-def inferProp (ctx : ICtx) : Ast → List Choice
+/-- Readings of a statement. In a relation chain `a < b < c` is `a < b ∧ b < c`; an equality
+chain repeats its smallest member, `a(n) = n^2 = n*n` becoming `a n = n ^ 2 ∧ a n = n * n`,
+unless every member is big, in which case all of them are listed once under `List.Pairwise`. -/
+partial def inferProp (ctx : ICtx) : Ast → List Choice
   | .rel h rest _ =>
     let items := #[h] ++ rest.map (·.2)
     let ops := rest.map (·.1)
@@ -348,6 +420,30 @@ def inferProp (ctx : ICtx) : Ast → List Choice
         conjoin ctx.k pairs
     else
       conjoin ctx.k ((List.range ops.size).map fun i => relReadings ctx ops[i]! items[i]! items[i+1]!)
+  | .logic op args _ =>
+    let parts := args.toList.map (inferProp ctx)
+    let nary (sym : String) (prec : Nat) : List Choice :=
+      if parts.length == 1 then parts.headD []
+      else (kbest ctx.k parts).map fun combo =>
+        propChoice (combo.foldl (fun s c => s + c.cost) 0)
+          (.node (Builtins.connectiveAlt sym prec combo.size) (combo.map (·.expr)))
+    match op with
+    | .and => nary "∧" 35
+    | .or => nary "∨" 30
+    | .implies => combine ctx.k Builtins.impAlt parts
+    | .not =>
+      (parts.headD []).map fun c =>
+        propChoice c.cost (.node Builtins.notAlt #[c.expr])
+  | .elem e dom _ => elemReadings ctx e dom
+  | .analytic var body _ => Id.run do
+    let some vt := ctx.varTy? var | return []
+    if vt != .real && vt != .complex then return []
+    let bodyTab := infer ctx body
+    let mut out : List Choice := []
+    for rt in (if vt == .complex then [Ty.complex] else [.real, .complex]) do
+      for c in bodyTab.atMost rt ctx.k do
+        out := out ++ [propChoice (c.cost + 2) (.bind Builtins.analyticAlt var vt #[] c.expr)]
+    return ((out.toArray.qsort fun a b => a.cost < b.cost).toList).take ctx.k
   | _ => []
 
 /-- A guard such as `n > 1`, as a hypothesis on the bound variable. -/

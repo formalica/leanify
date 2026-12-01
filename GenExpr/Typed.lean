@@ -24,6 +24,10 @@ inductive TExpr where
   | node (alt : Alt) (args : Array TExpr)
   | agg (kind : AggKind) (var : String) (lo hi dv : Option TExpr) (loStrict hiStrict : Bool)
       (body : TExpr) (ty : Ty)
+  /-- A Lean construct binding `var : varTy` in `body`, such as `deriv (fun z => …) z`. The
+  template of `alt` refers to `args` as `{0}`, `{1}`, …, and to the variable, its type and the
+  body as `{v}`, `{T}` and `{b}`; its result type is the node's type. -/
+  | bind (alt : Alt) (var : String) (varTy : Ty) (args : Array TExpr) (body : TExpr)
 deriving Repr, BEq
 
 instance : Inhabited TExpr := ⟨.lit "0" .nat⟩
@@ -35,6 +39,7 @@ def ty : TExpr → Ty
   | .cast _ d _ => d
   | .node a _ => a.result
   | .agg _ _ _ _ _ _ _ _ t => t
+  | .bind a _ _ _ _ => a.result
 
 /-- Numerals elaborate at any numeric type, so casting one is never the cheaper reading. -/
 def isLiteral : TExpr → Bool
@@ -46,9 +51,11 @@ partial def children : TExpr → Array TExpr
   | .cast _ _ e => #[e]
   | .node _ args => args
   | .agg _ _ lo hi dv _ _ body _ => (#[lo, hi, dv].filterMap id).push body
+  | .bind _ _ _ args body => args.push body
 
 partial def alts : TExpr → Array Alt
   | .node a args => args.foldl (fun acc x => acc ++ alts x) #[a]
+  | .bind a _ _ args body => (args.push body).foldl (fun acc x => acc ++ alts x) #[a]
   | e => (children e).foldl (fun acc x => acc ++ alts x) #[]
 
 private def dedup (xs : Array String) : Array String :=
@@ -80,6 +87,7 @@ partial def computable : TExpr → Bool
   | .agg _ _ lo hi dv _ _ body t =>
     t.isComputable && (hi.isSome || dv.isSome) &&
       ((#[lo, hi, dv].filterMap id).all computable) && computable body
+  | .bind .. => false
 
 partial def size : TExpr → Nat
   | e => (children e).foldl (fun acc x => acc + size x) 1
@@ -100,6 +108,9 @@ partial def format : TExpr → String
       | none, some l, none => s!"{v}>={format l}"
       | _, _, _ => v
     s!"{k}:{ty}\{{dom}}(" ++ format body ++ ")"
+  | .bind a v vt args body =>
+    s!"{a.key}[{v}:{vt}]" ++ "[" ++ String.intercalate ", " ((args.push body).toList.map format) ++
+      "]"
 
 instance : ToString TExpr := ⟨format⟩
 

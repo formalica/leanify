@@ -396,6 +396,7 @@ partial def evalExpr (ctx : EvalCtx) (locals : Array (String × Val)) : TExpr �
     for i in idxs do
       acc ← arith combine ty ty acc (← evalExpr ctx (locals.push (var, .nat i)) body)
     return acc
+  | .bind a _ _ _ _ => throw (.notComputable a.result)
 
 /-- The values the binder ranges over. -/
 partial def aggIndices (ctx : EvalCtx) (locals : Array (String × Val))

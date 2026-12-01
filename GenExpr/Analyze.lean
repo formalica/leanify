@@ -81,6 +81,12 @@ partial def nameInfo (cls : Classifier) (locals : Array String) : Ast → NameIn
     acc.merge (nameInfo cls inner body)
   | .rel h rest _ =>
     rest.foldl (fun acc (_, e) => acc.merge (nameInfo cls locals e)) (nameInfo cls locals h)
+  | .deriv var o body _ =>
+    let acc := (#[o].filterMap id).foldl (fun acc e => acc.merge (nameInfo cls locals e))
+      NameInfo.ground
+    acc.merge (nameInfo cls (locals.push var) body)
+  | .analytic var body _ => nameInfo cls (locals.push var) body
+  | e => e.children.foldl (fun acc a => acc.merge (nameInfo cls locals a)) NameInfo.ground
 
 /-- `f(x, y) = rhs` or `c = rhs`: the head name and its parameter names, when the left-hand side
 of a relation chain has that shape. -/
@@ -111,6 +117,7 @@ where
       let acc := (#[lo, hi, dv].filterMap id).foldl go acc
       go acc body
     | .rel h rest _ => rest.foldl (fun a (_, x) => go a x) (go acc h)
+    | e => e.children.foldl go acc
 
 /-- An integer literal, possibly negated. -/
 def intLit? : Ast → Option Int

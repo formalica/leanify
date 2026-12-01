@@ -77,6 +77,40 @@ instance : ToString AggKind := ⟨name⟩
 
 end AggKind
 
+/-- Propositional connectives. `not` takes one argument, `implies` two, the others any number. -/
+inductive LogicOp where
+  | and | or | not | implies
+deriving DecidableEq, Repr, Inhabited, BEq, Hashable
+
+namespace LogicOp
+
+def name : LogicOp → String
+  | .and => "and" | .or => "or" | .not => "not" | .implies => "implies"
+
+instance : ToString LogicOp := ⟨name⟩
+
+end LogicOp
+
+/-- Number sets a value can be stated to belong to. -/
+inductive NumSet where
+  | integers | rationals | reals | complexes | primes
+deriving DecidableEq, Repr, Inhabited, BEq, Hashable
+
+namespace NumSet
+
+def name : NumSet → String
+  | .integers => "Integers" | .rationals => "Rationals" | .reals => "Reals"
+  | .complexes => "Complexes" | .primes => "Primes"
+
+def ofString? : String → Option NumSet
+  | "Integers" => some .integers | "Rationals" => some .rationals | "Reals" => some .reals
+  | "Complexes" => some .complexes | "Primes" => some .primes
+  | _ => none
+
+instance : ToString NumSet := ⟨name⟩
+
+end NumSet
+
 /-- The binder of an aggregator is inlined into `Ast.agg` to keep `Ast` a single inductive;
 `Ast.mkAgg` / `Ast.binder?` provide the record view. Several binders nest as several `agg` nodes. -/
 inductive Ast where
@@ -94,6 +128,16 @@ inductive Ast where
       (divisorOf : Option Ast) (body : Ast) (sp : Span)
   /-- A relation chain: `a = b = c` is `rel a [(eq, b), (eq, c)]`. -/
   | rel (head : Ast) (rest : Array (RelOp × Ast)) (sp : Span)
+  /-- `{a, b, c}`, such as the parameter list of a generalized hypergeometric function. -/
+  | list (elems : Array Ast) (sp : Span)
+  /-- The derivative of `fun var => body` at `var`, of the given order (`none` is the first). -/
+  | deriv (var : String) (order : Option Ast) (body : Ast) (sp : Span)
+  /-- A propositional combination of statements. -/
+  | logic (op : LogicOp) (args : Array Ast) (sp : Span)
+  /-- `e ∈ S` for a number set `S`. -/
+  | elem (e : Ast) (dom : NumSet) (sp : Span)
+  /-- `fun var => body` is analytic at `var`. -/
+  | analytic (var : String) (body : Ast) (sp : Span)
 deriving Repr, Inhabited, BEq
 
 /-- Record view of an aggregator binder. -/
@@ -118,7 +162,8 @@ def binder? : Ast → Option BinderSpec
 
 def span : Ast → Span
   | .num _ sp | .dec _ _ sp | .ident _ sp | .app _ _ sp | .un _ _ sp | .bin _ _ _ sp
-  | .fact _ _ sp | .agg _ _ _ _ _ _ _ _ sp | .rel _ _ sp => sp
+  | .fact _ _ sp | .agg _ _ _ _ _ _ _ _ sp | .rel _ _ sp | .list _ sp | .deriv _ _ _ sp
+  | .logic _ _ sp | .elem _ _ sp | .analytic _ _ sp => sp
 
 def withSpan (sp : Span) : Ast → Ast
   | .num v _ => .num v sp
@@ -130,6 +175,11 @@ def withSpan (sp : Span) : Ast → Ast
   | .fact k e _ => .fact k e sp
   | .agg k v lo hi ls hs dv b _ => .agg k v lo hi ls hs dv b sp
   | .rel h rest _ => .rel h rest sp
+  | .list xs _ => .list xs sp
+  | .deriv v o b _ => .deriv v o b sp
+  | .logic op xs _ => .logic op xs sp
+  | .elem e d _ => .elem e d sp
+  | .analytic v b _ => .analytic v b sp
 
 /-- Extends a relation chain, so that `a = b = c` is one node rather than nested ones. -/
 def appendRel (lhs : Ast) (op : RelOp) (rhs : Ast) (sp : Span) : Ast :=
@@ -146,16 +196,18 @@ def isAtom : Ast → Bool
 lone name, or a bare call like `A(x)` — states nothing, however well formed it is. -/
 partial def hasStructure : Ast → Bool
   | .num .. | .dec .. | .ident .. => false
-  | .un .. | .bin .. | .fact .. | .agg .. | .rel .. => true
-  | .app _ args _ => args.any hasStructure
+  | .un .. | .bin .. | .fact .. | .agg .. | .rel .. | .deriv .. | .logic .. | .elem ..
+  | .analytic .. => true
+  | .app _ args _ | .list args _ => args.any hasStructure
 
 partial def children : Ast → Array Ast
   | .num .. | .dec .. | .ident .. => #[]
-  | .app _ args _ => args
-  | .un _ e _ | .fact _ e _ => #[e]
+  | .app _ args _ | .list args _ | .logic _ args _ => args
+  | .un _ e _ | .fact _ e _ | .elem e _ _ | .analytic _ e _ => #[e]
   | .bin _ l r _ => #[l, r]
   | .agg _ _ lo hi _ _ dv body _ => #[lo, hi, dv].filterMap id |>.push body
   | .rel h rest _ => rest.map (·.2) |>.insertIdx 0 h
+  | .deriv _ o body _ => (#[o].filterMap id).push body
 
 /-- Fully parenthesised rendering, used as the golden form in parser tests. -/
 partial def format : Ast → String
@@ -182,6 +234,13 @@ partial def format : Ast → String
   | .rel h rest _ =>
       "(" ++ format h ++
         String.join (rest.toList.map fun (op, e) => " " ++ op.symbol ++ " " ++ format e) ++ ")"
+  | .list xs _ => "{" ++ String.intercalate ", " (xs.toList.map format) ++ "}"
+  | .deriv v o body _ =>
+      let ord := match o with | some k => s!"^{format k}" | none => ""
+      s!"d{ord}/d{v}(" ++ format body ++ ")"
+  | .logic op xs _ => s!"{op}(" ++ String.intercalate ", " (xs.toList.map format) ++ ")"
+  | .elem e d _ => s!"({format e} in {d})"
+  | .analytic v body _ => s!"analytic_{v}(" ++ format body ++ ")"
 
 instance : ToString Ast := ⟨format⟩
 

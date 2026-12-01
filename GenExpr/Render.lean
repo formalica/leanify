@@ -30,46 +30,129 @@ def selfToken : String := "«self»"
 structure RenderStyle where
   /-- Emit `n !` (needs `open Nat`) instead of `Nat.factorial n`. -/
   postfixFactorial : Bool := false
+  /-- Inside an all-literal subtree that is already ascribed as a whole. -/
+  bareLiterals : Bool := false
 deriving Inhabited
 
 /-! ## Rendering -/
 
-private def fill (template : String) (args : Array String) : String := Id.run do
-  let mut out := template
-  for i in [0:args.size] do
-    out := out.replace s!"\{{i}}" args[i]!
+/-- Fills `{0}`, `{1}`, … with `args` and the named placeholders `{v}`, `{T}`, `{b}` with
+`named`, in one pass, so that braces inside a filled-in argument — a multiset literal `{1}` — are
+never mistaken for a placeholder. -/
+private def fillAll (template : String) (args : Array String)
+    (named : List (String × String) := []) : String := Id.run do
+  let cs := template.toList.toArray
+  let mut out := ""
+  let mut i := 0
+  for _ in [0:cs.size] do
+    if i ≥ cs.size then break
+    if cs[i]! == '{' then
+      let close := (List.range 4).find? fun d => cs[i + 1 + d]? == some '}'
+      if let some d := close then
+        let key := String.ofList (cs.extract (i + 1) (i + 1 + d)).toList
+        let val := match key.toNat? with
+          | some n => args[n]?
+          | none => named.lookup key
+        if let some r := val then
+          out := out ++ r
+          i := i + 2 + d
+          continue
+    out := out.push cs[i]!
+    i := i + 1
   return out
+
+private def fill (template : String) (args : Array String) : String := fillAll template args
 
 private def paren (need : Bool) (s : String) : String := if need then "(" ++ s ++ ")" else s
 
-/-- A subtree of nothing but numerals carries no type information of its own. -/
+/-- A subtree of nothing but numerals carries no type information of its own. A power with a
+non-natural exponent is not such a subtree: its exponent has a type of its own. -/
 private partial def allLiterals : TExpr → Bool
   | .lit .. | .dec .. => true
-  | .node a args => a.transparent && args.all allLiterals
+  | .node a args =>
+    a.transparent && args.all allLiterals &&
+      !(a.key == "^" && (args[1]?.any fun y => y.ty != .nat))
+  | _ => false
+
+/-- Numerals combined by arithmetic only, powers included. -/
+private partial def literalOnly : TExpr → Bool
+  | .lit .. | .dec .. => true
+  | .node a args => a.transparent && args.all literalOnly
   | _ => false
 
 mutual
 
 /-- `ctx` is the precedence of the position the term appears in. -/
 partial def render (st : RenderStyle) (ctx : Nat) : TExpr → String
-  | .lit t ty => paren (ty != .nat && ty.isNumeric && ctx > 1023) s!"{t}"
-  | .dec w f ty => paren (ty != .rat) s!"{w}.{f}"
+  | .lit t _ => t
+  | .dec w f ty =>
+    if ty == .rat || st.bareLiterals then paren (ctx > 1023) s!"{w}.{f}"
+    else s!"({w}.{f} : {ty.render})"
   | .var n _ => n
-  | .cast _ d e => s!"({render st 0 e} : {d.render})"
+  | .cast s d e =>
+    let pinned := s!"(({render st 0 e} : {s.render}) : {d.render})"
+    match e with
+    | .node a _ => if a.generic then pinned else s!"({render st 0 e} : {d.render})"
+    -- A binder elaborated at the target type would move the cast inside it.
+    | .agg .. | .bind .. => pinned
+    | _ => s!"({render st 0 e} : {d.render})"
   | e@(.node a args) =>
     -- `floor` on ℕ and similar identities add no syntax, so precedence passes straight through.
     if a.template == "{0}" && args.size == 1 then render st ctx args[0]!
     -- One ascription pins an all-literal subtree that Lean would otherwise default to `ℕ`.
-    else if a.result != .nat && a.result.isNumeric && allLiterals e then
-      s!"({fill a.template (renderArgs st a args)} : {a.result.render})"
+    else if a.result != .nat && a.result.isNumeric && allLiterals e && !st.bareLiterals then
+      s!"({fill a.template (renderArgs { st with bareLiterals := true } a args)} : {a.result.render})"
     else paren (a.prec < ctx) (fill a.template (renderArgs st a args))
   | .agg kind v lo hi dv _ hiStrict body ty =>
-    -- A big operator's body extends to the right, so an aggregator used as an operand always
-    -- needs parentheses.
-    paren (ctx > 0) (renderAgg st kind v lo hi dv hiStrict body ty)
+    -- A big operator parses its body at precedence 67, so it needs no parentheses as the body
+    -- of another; as an operand it gets them, which is required above 67 and clearer below.
+    paren (ctx != 0 && ctx != 67) (renderAgg st kind v lo hi dv hiStrict body ty)
+  | .bind a v vt args body =>
+    -- The binder of a `fun` is annotated unless it is complex: a cast `(x : ℂ)` in the body
+    -- would otherwise make Lean infer `x : ℂ`. A numeral body gets its type too.
+    let binder := if vt == .complex then v else s!"({v} : {vt.render})"
+    let b := match body with
+      | .lit t ty => s!"({t} : {ty.render})"
+      | _ => render st 0 body
+    paren (a.prec < ctx)
+      (fillAll a.template (renderArgs st a args)
+        [("v", v), ("V", binder), ("T", vt.render), ("b", b)])
 
 partial def renderArgs (st : RenderStyle) (a : Alt) (args : Array TExpr) : Array String :=
-  args.mapIdx fun i x => render st (a.argPrec[i]?.getD 1024) x
+  args.mapIdx fun i x =>
+    -- The exponent of a non-natural power has a type of its own, and so has a numeral base:
+    -- neither can be read off the context.
+    let ownTy := a.key == "^" && (args[1]?.any fun y => y.ty != .nat)
+    let st := if ownTy then { st with bareLiterals := false } else st
+    if ownTy && i == 0 && x.isLiteral && x.ty != .nat then
+      match x with
+      | .lit t ty => s!"({t} : {ty.render})"
+      | _ => render st 1024 x
+    else if ownTy && i == 1 && x.ty != .nat && literalOnly x && !allLiterals x then
+      s!"({render st 0 x} : {x.ty.render})"
+    else render st (a.argPrec[i]?.getD 1024) x
+
+/-- The finite set a bounded sum or product ranges over. The index is an integer when its lower
+bound is; a natural index whose upper bound is only an integer stops at `(hi + 1).toNat`, which
+is empty exactly when the integer range is. -/
+private partial def renderRange (st : RenderStyle) (l h : TExpr) (hiStrict : Bool) : String :=
+  if l.ty == .int then
+    let op := if hiStrict then "Finset.Ico" else "Finset.Icc"
+    s!"{op} ({render st 0 l} : ℤ) {render st 1024 h}"
+  else
+    let hiTerm :=
+      if h.ty == .int then
+        if hiStrict then some s!"{render st 1024 h}.toNat" else some s!"({render st 65 h} + 1).toNat"
+      else none
+    match l, hiTerm with
+    | .lit "0" _, some ht => s!"Finset.range {ht}"
+    | _, some ht => s!"Finset.Ico {render st 1024 l} {ht}"
+    | .lit "0" _, none =>
+      if hiStrict then s!"Finset.range {render st 1024 h}"
+      else s!"Finset.range ({render st 65 h} + 1)"
+    | _, none =>
+      if hiStrict then s!"Finset.Ico {render st 1024 l} {render st 1024 h}"
+      else s!"Finset.Icc {render st 1024 l} {render st 1024 h}"
 
 partial def renderAgg (st : RenderStyle) (kind : AggKind) (v : String) (lo hi dv : Option TExpr)
     (hiStrict : Bool) (body : TExpr) (ty : Ty) : String :=
@@ -77,27 +160,29 @@ partial def renderAgg (st : RenderStyle) (kind : AggKind) (v : String) (lo hi dv
   match kind, dv, lo, hi with
   | _, some d, _, _ =>
     let sym := if kind == .prod then "∏" else "∑"
-    s!"{sym} {v} ∈ Nat.divisors {render st 1024 d}, {render st 0 body}"
+    s!"{sym} {v} ∈ Nat.divisors {render st 1024 d}, {render st 67 body}"
   | .integral, none, some l, some h =>
-    s!"∫ {v} in ({render st 0 l} : ℝ)..{render st 0 h}, {render st 0 body}"
+    s!"∫ {v} in ({render st 0 l} : ℝ)..{render st 0 h}, {render st 60 body}"
+  | .integral, none, some l, none => s!"∫ {v} in Set.Ioi ({render st 0 l} : ℝ), {render st 60 body}"
+  | .integral, none, none, some h => s!"∫ {v} in Set.Iio ({render st 0 h} : ℝ), {render st 60 body}"
+  | .integral, none, none, none => s!"∫ {v} : ℝ, {render st 60 body}"
   | _, none, some l, some h =>
     let sym := if kind == .prod then "∏" else "∑"
-    let set :=
-      match l with
-      | .lit "0" _ => if hiStrict then s!"Finset.range {render st 1024 h}"
-                      else s!"Finset.range ({render st 65 h} + 1)"
-      | _ => if hiStrict then s!"Finset.Ico {render st 1024 l} {render st 1024 h}"
-             else s!"Finset.Icc {render st 1024 l} {render st 1024 h}"
-    s!"{sym} {v} ∈ {set}, {render st 0 body}"
+    s!"{sym} {v} ∈ {renderRange st l h hiStrict}, {render st 67 body}"
   | _, none, some l, none =>
     -- Unbounded: reindex from zero rather than guarding inside the body.
     let sym := if kind == .prod then "∏'" else "∑'"
     let shifted :=
       match l with
       | .lit "0" _ => body
-      | .lit s _ => substVar v (natPlus (s.toNat!) (.var v .nat)) body
-      | _ => body
-    s!"{sym} {v} : ℕ, {render st 0 shifted}"
+      | .lit s .nat => substVar v (natPlus (s.toNat!) (.var v .nat)) body
+      | _ =>
+        if l.ty == .nat then substVar v (.node natAddAlt #[.var v .nat, l]) body
+        else substVar v (.node intAddAlt #[.cast .nat .int (.var v .nat), l]) body
+    s!"{sym} {v} : ℕ, {render st 67 shifted}"
+  | _, none, none, none =>
+    let sym := if kind == .prod then "∏'" else "∑'"
+    s!"{sym} {v} : ℤ, {render st 67 body}"
   | _, _, _, _ => s!"«unsupported {kind} over {ty.render}»"
 
 end

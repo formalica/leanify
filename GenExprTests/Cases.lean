@@ -87,7 +87,7 @@ def corpus : Array Case := #[
     expect := some "3 * n ^ 2 + 6 - 7 * n" },
   { name := "09 A084847, rational intermediates"
     input := "a(n) = 2*3^n+(n-2)*2^(2n-1)", values := [1, 4, 18, 86, 418, 2022]
-    expect := some "⌊2 * 3 ^ n + ((n : ℚ) - 2) * 2 ^ (2 * (n : ℤ) - 1)⌋₊" },
+    expect := some "⌊2 * 3 ^ n + ((n : ℚ) - 2) * (2 : ℚ) ^ (2 * (n : ℤ) - 1)⌋₊" },
   { name := "10 mod precedence"
     input := "a(n) = 3*n + (9*n mod 6 - 6)"
     expect := some "3 * n + (9 * n % 6 - 6)" },

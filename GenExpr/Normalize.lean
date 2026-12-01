@@ -85,12 +85,19 @@ partial def substVar (name : String) (repl : TExpr) : TExpr → TExpr
     else
       .agg k v (lo.map (substVar name repl)) (hi.map (substVar name repl))
         (dv.map (substVar name repl)) ls hs (substVar name repl b) t
+  | .bind a v vt args b =>
+    .bind a v vt (args.map (substVar name repl)) (if v == name then b else substVar name repl b)
   | e => e
 
+def natAddAlt : Alt :=
+  { key := "+", template := "{0} + {1}", params := #[.nat, .nat], result := .nat,
+    transparent := true, prec := 65, argPrec := #[65, 66] }
+
+def intAddAlt : Alt :=
+  { natAddAlt with params := #[.int, .int], result := .int }
+
 def natPlus (n : Nat) (e : TExpr) : TExpr :=
-  .node { key := "+", template := "{0} + {1}", params := #[.nat, .nat], result := .nat,
-          transparent := true, prec := 65, argPrec := #[65, 66] }
-    #[e, .lit (toString n) .nat]
+  .node natAddAlt #[e, .lit (toString n) .nat]
 
 /-- `(n + k) - c` becomes `n + (k - c)`. Shifting a recursive definition past its base cases
 produces such terms, and the arithmetic has to be done here rather than left to `omega`. -/
